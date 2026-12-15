@@ -1,0 +1,775 @@
+using System.Globalization;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using RemoteImageryPreview.Imaging;
+using RemoteImageryPreview.Models;
+
+namespace RemoteImageryPreview.Services;
+
+public readonly record struct CdseCredentials(string ClientId, string ClientSecret)
+{
+    public static CdseCredentials Empty => new(string.Empty, string.Empty);
+
+    public bool IsConfigured =>
+        !string.IsNullOrWhiteSpace(ClientId) && !string.IsNullOrWhiteSpace(ClientSecret);
+
+    public override string ToString() =>
+        IsConfigured ? $"CdseCredentials(ClientId={MaskClientId(ClientId)}, Secret=***)" : "CdseCredentials(Empty)";
+
+    public static string MaskClientId(string? id)
+    {
+        if (string.IsNullOrWhiteSpace(id))
+        {
+            return "(empty)";
+        }
+
+        string trimmed = id.Trim();
+        return trimmed.Length <= 6 ? "***" : $"{trimmed[..3]}***{trimmed[^3..]}";
+    }
+}
+
+public readonly record struct CdseCredentialResolution(
+    CdseCredentials Credentials,
+    string SourceLabel);
+
+public sealed class CdseNotConfiguredException : InvalidOperationException
+{
+    public const string DefaultGuidanceMessage =
+        "未配置哥白尼 CDSE 密钥：请在上方填写 Client ID 与 Client Secret 并点击「保存并验证」（或在插件设置/环境变量中配置），也可直接切换免登录的「哥白尼 S2 年度无云 (EOX)」或「Sentinel-2 L2A」。";
+
+    public CdseNotConfiguredException(string? message = null)
+        : base(string.IsNullOrWhiteSpace(message) ? DefaultGuidanceMessage : message)
+    {
+    }
+}
+
+/// <summary>
+/// Manages optional Copernicus CDSE OAuth2 credentials in a private file inside the plugin data directory.
+/// Resolution priority: private file (cdse_credentials.json) &gt; plugin.json settings &gt; environment variables (CDSE_CLIENT_ID / CDSE_CLIENT_SECRET).
+/// </summary>
+public static class CdseCredentialStore
+{
+    public const string PrivateFileName = "cdse_credentials.json";
+    public const string EnvClientIdKey = "CDSE_CLIENT_ID";
+    public const string EnvClientSecretKey = "CDSE_CLIENT_SECRET";
+    private static readonly JsonSerializerOptions IndentedJson = new() { WriteIndented = true };
+
+    public static string GetPrivateFilePath(string? pluginDataDir)
+    {
+        string baseDir = !string.IsNullOrWhiteSpace(pluginDataDir)
+            ? pluginDataDir
+            : Path.Combine(Path.GetTempPath(), "GeoPreviewer-RemoteImagery");
+        return Path.Combine(baseDir, PrivateFileName);
+    }
+
+    public static CdseCredentialResolution Resolve(
+        string? privateFilePath,
+        PluginSettings settings,
+        Func<string, string?>? envReader = null)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+
+        // 1. Private file in plugin data directory (highest priority)
+        if (!string.IsNullOrWhiteSpace(privateFilePath) && TryLoadPrivateFile(privateFilePath, out CdseCredentials fileCreds))
+        {
+            return new CdseCredentialResolution(fileCreds, "私有文件");
+        }
+
+        // 2. plugin.json host settings
+        var settingCreds = new CdseCredentials(
+            (settings.CdseClientId ?? string.Empty).Trim(),
+            (settings.CdseClientSecret ?? string.Empty).Trim());
+        if (settingCreds.IsConfigured)
+        {
+            return new CdseCredentialResolution(settingCreds, "插件设置");
+        }
+
+        // 3. Process environment variables
+        Func<string, string?> readEnv = envReader ?? Environment.GetEnvironmentVariable;
+        string envId = (readEnv(EnvClientIdKey) ?? string.Empty).Trim();
+        string envSecret = (readEnv(EnvClientSecretKey) ?? string.Empty).Trim();
+        var envCreds = new CdseCredentials(envId, envSecret);
+        if (envCreds.IsConfigured)
+        {
+            return new CdseCredentialResolution(envCreds, "环境变量");
+        }
+
+        return new CdseCredentialResolution(CdseCredentials.Empty, "未配置");
+    }
+
+    public static bool TryLoadPrivateFile(string privateFilePath, out CdseCredentials credentials)
+    {
+        credentials = CdseCredentials.Empty;
+        if (string.IsNullOrWhiteSpace(privateFilePath) || !File.Exists(privateFilePath))
+        {
+            return false;
+        }
+
+        try
+        {
+            string raw = File.ReadAllText(privateFilePath, Encoding.UTF8);
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                return false;
+            }
+
+            using var doc = JsonDocument.Parse(raw);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            string id = doc.RootElement.TryGetProperty("client_id", out JsonElement idEl) && idEl.ValueKind == JsonValueKind.String
+                ? (idEl.GetString() ?? string.Empty).Trim()
+                : string.Empty;
+            string secret = doc.RootElement.TryGetProperty("client_secret", out JsonElement secEl) && secEl.ValueKind == JsonValueKind.String
+                ? (secEl.GetString() ?? string.Empty).Trim()
+                : string.Empty;
+
+            var candidate = new CdseCredentials(id, secret);
+            if (candidate.IsConfigured)
+            {
+                credentials = candidate;
+                return true;
+            }
+        }
+        catch
+        {
+            // Ignore corrupted/unreadable credential file; treat as unconfigured.
+        }
+
+        return false;
+    }
+
+    public static void SavePrivateFile(string privateFilePath, CdseCredentials credentials)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(privateFilePath);
+        if (!credentials.IsConfigured)
+        {
+            throw new ArgumentException("Client ID 与 Client Secret 均不能为空。", nameof(credentials));
+        }
+
+        string? dir = Path.GetDirectoryName(privateFilePath);
+        if (!string.IsNullOrWhiteSpace(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
+        var payload = new Dictionary<string, string>
+        {
+            ["client_id"] = credentials.ClientId.Trim(),
+            ["client_secret"] = credentials.ClientSecret.Trim(),
+        };
+        string json = JsonSerializer.Serialize(payload, IndentedJson);
+        var utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+        File.WriteAllText(privateFilePath, json, utf8NoBom);
+    }
+
+    public static void ClearPrivateFile(string privateFilePath)
+    {
+        if (string.IsNullOrWhiteSpace(privateFilePath))
+        {
+            return;
+        }
+
+        try
+        {
+            if (File.Exists(privateFilePath))
+            {
+                File.Delete(privateFilePath);
+            }
+        }
+        catch
+        {
+            // Ignore race if file was already deleted.
+        }
+    }
+}
+
+/// <summary>
+/// Pure-BCL client for the official Copernicus Data Space Ecosystem (CDSE) OAuth2 token exchange
+/// and Sentinel Hub Process API (sentinel-2-l2a, leastCC mosaicking, 6 built-in Evalscripts).
+/// Strictly redacts client_secret and access_token from all exception messages and diagnostics.
+/// </summary>
+public sealed partial class CopernicusCdseClient : IDisposable
+{
+    public const string TokenEndpoint = "https://identity.dataspace.copernicus.eu/auth/realms/CDSE/protocol/openid-connect/token";
+    public const string ProcessEndpoint = "https://sh.dataspace.copernicus.eu/api/v1/process";
+    public const string DashboardSettingsUrl = "https://shapps.dataspace.copernicus.eu/dashboard/#/account/settings";
+    public const string CollectionId = "sentinel-2-l2a";
+    public const string Epsg3857CrsUri = "http://www.opengis.net/def/crs/EPSG/0/3857";
+    public const string Epsg4326CrsUri = "http://www.opengis.net/def/crs/EPSG/0/4326";
+    public const int MinZoomLevel = 9;
+    public const int MaxZoomLevel = 14;
+    public const int TilePixelSize = 256;
+
+    private const double HalfWorldMeters = Math.PI * 6378137.0;
+    private static readonly TimeSpan RefreshLeadTime = TimeSpan.FromSeconds(60);
+
+    private readonly HttpClient _http;
+    private readonly Func<DateTimeOffset> _utcNow;
+    private readonly SemaphoreSlim _tokenLock = new(1, 1);
+
+    private string? _cachedToken;
+    private DateTimeOffset _cachedTokenExpiresUtc;
+    private string? _cachedCredFingerprint;
+    private int _disposed;
+
+    public CopernicusCdseClient(HttpClient httpClient, Func<DateTimeOffset>? utcNowProvider = null)
+    {
+        _http = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
+        _utcNow = utcNowProvider ?? (() => DateTimeOffset.UtcNow);
+    }
+
+    public static ImageryScene CreateVirtualScene(DateOnly startDate, DateOnly endDate, double maxCloudCover)
+    {
+        if (endDate < startDate)
+        {
+            (startDate, endDate) = (endDate, startDate);
+        }
+
+        double safeCloud = Math.Clamp(maxCloudCover, 0.0, 100.0);
+        return new ImageryScene(
+            Id: $"cdse-s2-{startDate:yyyyMMdd}-{endDate:yyyyMMdd}",
+            Source: ImagerySource.CopernicusCdse,
+            AcquiredUtc: new DateTimeOffset(endDate.Year, endDate.Month, endDate.Day, 0, 0, 0, TimeSpan.Zero),
+            CloudCover: safeCloud,
+            Platform: "Copernicus CDSE Sentinel-2 L2A",
+            Title: $"CDSE Sentinel-2 L2A ({startDate:yyyy-MM-dd}~{endDate:yyyy-MM-dd})",
+            IsMosaic: true,
+            MosaicStartDate: startDate,
+            MosaicEndDate: endDate,
+            MosaicMaxCloud: safeCloud);
+    }
+
+    public void InvalidateTokenCache()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        _tokenLock.Wait();
+        try
+        {
+            _cachedToken = null;
+            _cachedTokenExpiresUtc = DateTimeOffset.MinValue;
+            _cachedCredFingerprint = null;
+        }
+        finally
+        {
+            _tokenLock.Release();
+        }
+    }
+
+    public async Task<(bool Ok, string Message)> ValidateCredentialsAsync(
+        CdseCredentials credentials,
+        CancellationToken cancellationToken)
+    {
+        if (!credentials.IsConfigured)
+        {
+            return (false, CdseNotConfiguredException.DefaultGuidanceMessage);
+        }
+
+        try
+        {
+            _ = await GetAccessTokenAsync(credentials, forceRefresh: true, cancellationToken).ConfigureAwait(false);
+            return (true, $"哥白尼 CDSE 密钥验证通过（Client ID: {CdseCredentials.MaskClientId(credentials.ClientId)}）。");
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            string safe = SanitizeSensitiveText(ex.Message, credentials.ClientSecret, _cachedToken);
+            return (false, safe);
+        }
+    }
+
+    public async Task<string> GetAccessTokenAsync(
+        CdseCredentials credentials,
+        bool forceRefresh,
+        CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        if (!credentials.IsConfigured)
+        {
+            throw new CdseNotConfiguredException();
+        }
+
+        string fingerprint = ComputeCredentialFingerprint(credentials);
+        DateTimeOffset now = _utcNow();
+        if (!forceRefresh &&
+            _cachedToken is not null &&
+            string.Equals(_cachedCredFingerprint, fingerprint, StringComparison.Ordinal) &&
+            now < _cachedTokenExpiresUtc - RefreshLeadTime)
+        {
+            return _cachedToken;
+        }
+
+        await _tokenLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            now = _utcNow();
+            if (!forceRefresh &&
+                _cachedToken is not null &&
+                string.Equals(_cachedCredFingerprint, fingerprint, StringComparison.Ordinal) &&
+                now < _cachedTokenExpiresUtc - RefreshLeadTime)
+            {
+                return _cachedToken;
+            }
+
+            using var req = new HttpRequestMessage(HttpMethod.Post, TokenEndpoint)
+            {
+                Content = new FormUrlEncodedContent(new Dictionary<string, string>
+                {
+                    ["grant_type"] = "client_credentials",
+                    ["client_id"] = credentials.ClientId.Trim(),
+                    ["client_secret"] = credentials.ClientSecret.Trim(),
+                }),
+            };
+            req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+
+            using HttpResponseMessage resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+            string body = await resp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode)
+            {
+                string snippet = SanitizeSensitiveText(TruncateSnippet(body, 200), credentials.ClientSecret, _cachedToken);
+                throw new HttpRequestException($"哥白尼 CDSE OAuth2 鉴权失败 (HTTP {(int)resp.StatusCode}): {snippet}");
+            }
+
+            string? token = null;
+            double expiresIn = 600.0;
+            try
+            {
+                using var doc = JsonDocument.Parse(body);
+                if (doc.RootElement.TryGetProperty("access_token", out JsonElement tokEl) &&
+                    tokEl.ValueKind == JsonValueKind.String)
+                {
+                    token = tokEl.GetString();
+                }
+
+                if (doc.RootElement.TryGetProperty("expires_in", out JsonElement expEl) &&
+                    expEl.ValueKind == JsonValueKind.Number &&
+                    expEl.TryGetDouble(out double parsedExp) &&
+                    double.IsFinite(parsedExp) &&
+                    parsedExp > 0)
+                {
+                    expiresIn = parsedExp;
+                }
+            }
+            catch (JsonException)
+            {
+                throw new InvalidDataException("哥白尼 CDSE OAuth2 返回内容不是有效的 JSON。");
+            }
+
+            if (string.IsNullOrWhiteSpace(token))
+            {
+                throw new InvalidDataException("哥白尼 CDSE OAuth2 响应缺少有效的访问令牌。");
+            }
+
+            _cachedToken = token;
+            _cachedTokenExpiresUtc = now.AddSeconds(expiresIn);
+            _cachedCredFingerprint = fingerprint;
+            return token;
+        }
+        finally
+        {
+            _tokenLock.Release();
+        }
+    }
+
+    public async Task<byte[]?> FetchTileAsync(
+        CdseCredentials credentials,
+        int z,
+        int x,
+        int y,
+        DateOnly startDate,
+        DateOnly endDate,
+        double maxCloudCover,
+        RenderPreset preset,
+        CancellationToken cancellationToken)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || !credentials.IsConfigured)
+        {
+            return null;
+        }
+
+        if (z < MinZoomLevel || z > MaxZoomLevel)
+        {
+            return null;
+        }
+
+        long n = 1L << z;
+        if (x < 0 || x >= n || y < 0 || y >= n)
+        {
+            return null;
+        }
+
+        double tileMeters = (2.0 * HalfWorldMeters) / n;
+        double minX = -HalfWorldMeters + x * tileMeters;
+        double maxX = -HalfWorldMeters + (x + 1) * tileMeters;
+        double maxY = HalfWorldMeters - y * tileMeters;
+        double minY = HalfWorldMeters - (y + 1) * tileMeters;
+
+        string payload = BuildProcessPayloadJson(
+            [minX, minY, maxX, maxY],
+            Epsg3857CrsUri,
+            startDate,
+            endDate,
+            maxCloudCover,
+            TilePixelSize,
+            TilePixelSize,
+            "image/png",
+            preset);
+
+        try
+        {
+            byte[] bytes = await SendProcessApiAsync(credentials, payload, "image/png", cancellationToken).ConfigureAwait(false);
+            return bytes.Length >= 8 ? bytes : null;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public async Task<RenderedImagery> RenderPreviewAsync(
+        CdseCredentials credentials,
+        ImageryScene scene,
+        GeoBoundingBox bbox,
+        RenderPreset preset,
+        int maxEdgePx,
+        CancellationToken cancellationToken,
+        IProgress<string>? progress = null)
+    {
+        ArgumentNullException.ThrowIfNull(scene);
+        if (!credentials.IsConfigured)
+        {
+            throw new CdseNotConfiguredException();
+        }
+
+        if (!bbox.IsValid)
+        {
+            throw new ArgumentException("Invalid WGS84 bounding box.", nameof(bbox));
+        }
+
+        DateOnly endDate = scene.MosaicEndDate ?? DateOnly.FromDateTime(scene.AcquiredUtc.UtcDateTime);
+        DateOnly startDate = scene.MosaicStartDate ?? endDate.AddMonths(-5);
+        double maxCloud = scene.MosaicMaxCloud ?? 20.0;
+        (int width, int height) = bbox.ComputePixelSize(maxEdgePx, PluginSettings.PreviewHardCapPx);
+
+        progress?.Report($"正在通过哥白尼 CDSE Process API 渲染 {ImageryLabels.GetPresetCode(preset)}…");
+        string payload = BuildProcessPayloadJson(
+            [bbox.MinLon, bbox.MinLat, bbox.MaxLon, bbox.MaxLat],
+            Epsg4326CrsUri,
+            startDate,
+            endDate,
+            maxCloud,
+            width,
+            height,
+            "image/png",
+            preset);
+
+        byte[] bytes = await SendProcessApiAsync(credentials, payload, "image/png", cancellationToken).ConfigureAwait(false);
+        if (!PurePngEncoder.HasPngSignature(bytes))
+        {
+            throw new InvalidDataException("哥白尼 CDSE Process API 返回内容不是有效的 PNG 影像。");
+        }
+
+        string note = string.Format(
+            CultureInfo.InvariantCulture,
+            "哥白尼 CDSE 官方 S2 L2A (leastCC) · {0} · {1:yyyy-MM-dd}~{2:yyyy-MM-dd} · {3}×{4}px",
+            ImageryLabels.GetPresetCode(preset),
+            startDate,
+            endDate,
+            width,
+            height);
+
+        // XyzTileUrlTemplate MUST remain null for authenticated CDSE POST endpoints (never leak tokens into URLs).
+        return new RenderedImagery(bytes, width, height, scene, preset, bbox, "EPSG:4326", note, XyzTileUrlTemplate: null);
+    }
+
+    public async Task<ExportResult> ExportGeoTiffAsync(
+        CdseCredentials credentials,
+        ImageryScene scene,
+        GeoBoundingBox bbox,
+        RenderPreset preset,
+        int maxEdgePx,
+        string outputDirectory,
+        CancellationToken cancellationToken,
+        IProgress<string>? progress = null)
+    {
+        ArgumentNullException.ThrowIfNull(scene);
+        if (!credentials.IsConfigured)
+        {
+            throw new CdseNotConfiguredException();
+        }
+
+        if (string.IsNullOrWhiteSpace(outputDirectory))
+        {
+            throw new ArgumentException("Output directory is required.", nameof(outputDirectory));
+        }
+
+        DateOnly endDate = scene.MosaicEndDate ?? DateOnly.FromDateTime(scene.AcquiredUtc.UtcDateTime);
+        DateOnly startDate = scene.MosaicStartDate ?? endDate.AddMonths(-5);
+        double maxCloud = scene.MosaicMaxCloud ?? 20.0;
+        (int width, int height) = bbox.ComputePixelSize(maxEdgePx, PluginSettings.ExportHardCapPx);
+
+        progress?.Report("正在从哥白尼 CDSE 导出 GeoTIFF…");
+        string payload = BuildProcessPayloadJson(
+            [bbox.MinLon, bbox.MinLat, bbox.MaxLon, bbox.MaxLat],
+            Epsg4326CrsUri,
+            startDate,
+            endDate,
+            maxCloud,
+            width,
+            height,
+            "image/tiff",
+            preset);
+
+        byte[] bytes = await SendProcessApiAsync(credentials, payload, "image/tiff", cancellationToken).ConfigureAwait(false);
+        if (!PurePngEncoder.HasTiffSignature(bytes))
+        {
+            throw new InvalidDataException("哥白尼 CDSE Process API 返回内容不是有效的 GeoTIFF 文件。");
+        }
+
+        await Task.Run(() => Directory.CreateDirectory(outputDirectory), cancellationToken).ConfigureAwait(false);
+        string presetCode = ImageryLabels.GetPresetCode(preset);
+        string fileName = $"CDSE_S2_{startDate:yyyyMMdd}_{endDate:yyyyMMdd}_{presetCode}.tif";
+        string fullPath = Path.Combine(outputDirectory, fileName);
+        await File.WriteAllBytesAsync(fullPath, bytes, cancellationToken).ConfigureAwait(false);
+
+        return new ExportResult(
+            PrimaryFilePath: fullPath,
+            SidecarFiles: [],
+            Width: width,
+            Height: height,
+            Crs: "EPSG:4326",
+            Bbox: bbox,
+            PrimaryFileBytes: bytes.LongLength,
+            FormatNote: "哥白尼 CDSE 官方 Sentinel-2 L2A GeoTIFF (EPSG:4326，可直接拖入 GeoPreviewer 主画布)");
+    }
+
+    public static string BuildProcessPayloadJson(
+        double[] bbox,
+        string crsUri,
+        DateOnly startDate,
+        DateOnly endDate,
+        double maxCloudCoverage,
+        int width,
+        int height,
+        string mimeType,
+        RenderPreset preset)
+    {
+        ArgumentNullException.ThrowIfNull(bbox);
+        if (bbox.Length != 4)
+        {
+            throw new ArgumentException("bbox must have 4 elements.", nameof(bbox));
+        }
+
+        if (endDate < startDate)
+        {
+            (startDate, endDate) = (endDate, startDate);
+        }
+
+        int safeW = Math.Clamp(width, 64, PluginSettings.ExportHardCapPx);
+        int safeH = Math.Clamp(height, 64, PluginSettings.ExportHardCapPx);
+        double safeCloud = Math.Clamp(maxCloudCoverage, 0.0, 100.0);
+
+        var payload = new Dictionary<string, object>
+        {
+            ["input"] = new Dictionary<string, object>
+            {
+                ["bounds"] = new Dictionary<string, object>
+                {
+                    ["bbox"] = bbox,
+                    ["properties"] = new Dictionary<string, object>
+                    {
+                        ["crs"] = crsUri,
+                    },
+                },
+                ["data"] = new object[]
+                {
+                    new Dictionary<string, object>
+                    {
+                        ["type"] = CollectionId,
+                        ["dataFilter"] = new Dictionary<string, object>
+                        {
+                            ["timeRange"] = new Dictionary<string, string>
+                            {
+                                ["from"] = $"{startDate:yyyy-MM-dd}T00:00:00Z",
+                                ["to"] = $"{endDate:yyyy-MM-dd}T23:59:59Z",
+                            },
+                            ["maxCloudCoverage"] = safeCloud,
+                            ["mosaickingOrder"] = "leastCC",
+                        },
+                    },
+                },
+            },
+            ["output"] = new Dictionary<string, object>
+            {
+                ["width"] = safeW,
+                ["height"] = safeH,
+                ["responses"] = new object[]
+                {
+                    new Dictionary<string, object>
+                    {
+                        ["identifier"] = "default",
+                        ["format"] = new Dictionary<string, string>
+                        {
+                            ["type"] = mimeType,
+                        },
+                    },
+                },
+            },
+            ["evalscript"] = GetEvalscript(preset),
+        };
+
+        return JsonSerializer.Serialize(payload);
+    }
+
+    public static string GetEvalscript(RenderPreset preset) => preset switch
+    {
+        RenderPreset.TrueColor =>
+            "//VERSION=3\n" +
+            "function setup(){return{input:[\"B04\",\"B03\",\"B02\",\"dataMask\"],output:{bands:3}};}\n" +
+            "function evaluatePixel(s){if(s.dataMask===0)return[0,0,0];return[Math.min(1,s.B04*2.5),Math.min(1,s.B03*2.5),Math.min(1,s.B02*2.5)];}",
+
+        RenderPreset.FalseColor =>
+            "//VERSION=3\n" +
+            "function setup(){return{input:[\"B08\",\"B04\",\"B03\",\"dataMask\"],output:{bands:3}};}\n" +
+            "function evaluatePixel(s){if(s.dataMask===0)return[0,0,0];return[Math.min(1,s.B08*2.5),Math.min(1,s.B04*2.5),Math.min(1,s.B03*2.5)];}",
+
+        RenderPreset.Swir =>
+            "//VERSION=3\n" +
+            "function setup(){return{input:[\"B12\",\"B08\",\"B04\",\"dataMask\"],output:{bands:3}};}\n" +
+            "function evaluatePixel(s){if(s.dataMask===0)return[0,0,0];return[Math.min(1,s.B12*2.5),Math.min(1,s.B08*2.5),Math.min(1,s.B04*2.5)];}",
+
+        RenderPreset.Ndvi =>
+            "//VERSION=3\n" +
+            "function setup(){return{input:[\"B08\",\"B04\",\"dataMask\"],output:{bands:3}};}\n" +
+            "function evaluatePixel(s){if(s.dataMask===0)return[0,0,0];let v=(s.B08-s.B04)/(s.B08+s.B04+1e-6);return colorBlend(v,[-0.2,0.0,0.2,0.4,0.6,0.8],[[0.65,0.0,0.15],[0.96,0.43,0.26],[0.99,0.88,0.55],[0.65,0.85,0.42],[0.10,0.60,0.31],[0.0,0.41,0.22]]);}",
+
+        RenderPreset.Ndwi =>
+            "//VERSION=3\n" +
+            "function setup(){return{input:[\"B03\",\"B08\",\"dataMask\"],output:{bands:3}};}\n" +
+            "function evaluatePixel(s){if(s.dataMask===0)return[0,0,0];let v=(s.B03-s.B08)/(s.B03+s.B08+1e-6);return colorBlend(v,[-0.5,-0.1,0.0,0.2,0.5],[[0.97,0.98,1.0],[0.78,0.86,0.94],[0.42,0.68,0.84],[0.13,0.44,0.71],[0.03,0.19,0.42]]);}",
+
+        RenderPreset.Nbr =>
+            "//VERSION=3\n" +
+            "function setup(){return{input:[\"B08\",\"B12\",\"dataMask\"],output:{bands:3}};}\n" +
+            "function evaluatePixel(s){if(s.dataMask===0)return[0,0,0];let v=(s.B08-s.B12)/(s.B08+s.B12+1e-6);return colorBlend(v,[-0.5,-0.1,0.1,0.35,0.6,0.8],[[0.65,0.0,0.15],[0.96,0.43,0.26],[0.99,0.88,0.55],[0.65,0.85,0.42],[0.10,0.60,0.31],[0.0,0.41,0.22]]);}",
+
+        _ => throw new ArgumentOutOfRangeException(nameof(preset), preset, "Unsupported render preset."),
+    };
+
+    public static string SanitizeSensitiveText(string? raw, params string?[] secrets)
+    {
+        if (string.IsNullOrEmpty(raw))
+        {
+            return string.Empty;
+        }
+
+        string text = raw;
+        if (secrets is not null)
+        {
+            foreach (string? secret in secrets)
+            {
+                if (string.IsNullOrWhiteSpace(secret))
+                {
+                    continue;
+                }
+
+                string trimmed = secret.Trim();
+                text = text.Replace(trimmed, "[REDACTED]", StringComparison.Ordinal);
+                string escaped = Uri.EscapeDataString(trimmed);
+                if (!string.Equals(escaped, trimmed, StringComparison.Ordinal))
+                {
+                    text = text.Replace(escaped, "[REDACTED]", StringComparison.Ordinal);
+                }
+            }
+        }
+
+        text = BearerTokenRegex().Replace(text, "Bearer [REDACTED]");
+        text = JsonSecretFieldRegex().Replace(text, "$1\"[REDACTED]\"");
+        return text;
+    }
+
+    private async Task<byte[]> SendProcessApiAsync(
+        CdseCredentials credentials,
+        string payloadJson,
+        string acceptMime,
+        CancellationToken cancellationToken)
+    {
+        string? firstToken = null;
+        string? secondToken = null;
+
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            bool forceRefresh = attempt > 0;
+            string token = await GetAccessTokenAsync(credentials, forceRefresh, cancellationToken).ConfigureAwait(false);
+            if (attempt == 0) firstToken = token;
+            else secondToken = token;
+
+            using var req = new HttpRequestMessage(HttpMethod.Post, ProcessEndpoint)
+            {
+                Content = new StringContent(payloadJson, Encoding.UTF8, "application/json"),
+            };
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue(acceptMime));
+
+            using HttpResponseMessage resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+            if (resp.StatusCode == HttpStatusCode.Unauthorized && attempt == 0)
+            {
+                continue;
+            }
+
+            byte[] bodyBytes = await resp.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode)
+            {
+                string rawErr = Encoding.UTF8.GetString(bodyBytes, 0, Math.Min(bodyBytes.Length, 240));
+                string safeErr = SanitizeSensitiveText(rawErr, credentials.ClientSecret, firstToken, secondToken);
+                throw new HttpRequestException($"哥白尼 CDSE Process API 请求失败 (HTTP {(int)resp.StatusCode}): {safeErr}");
+            }
+
+            return bodyBytes;
+        }
+
+        throw new HttpRequestException("哥白尼 CDSE Process API 鉴权失败 (HTTP 401)。");
+    }
+
+    private static string ComputeCredentialFingerprint(CdseCredentials creds)
+    {
+        byte[] input = Encoding.UTF8.GetBytes($"{creds.ClientId.Trim()}\0{creds.ClientSecret.Trim()}");
+        return Convert.ToHexString(SHA256.HashData(input));
+    }
+
+    private static string TruncateSnippet(string text, int maxLen) =>
+        text.Length > maxLen ? text[..maxLen] : text;
+
+    [GeneratedRegex(@"Bearer\s+[A-Za-z0-9\-._~+/]+=*", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex BearerTokenRegex();
+
+    [GeneratedRegex(@"(""(?:access_token|refresh_token|client_secret|id_token)""\s*:\s*)""[^""]*""", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex JsonSecretFieldRegex();
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+        {
+            _cachedToken = null;
+            _cachedCredFingerprint = null;
+            _tokenLock.Dispose();
+        }
+    }
+}

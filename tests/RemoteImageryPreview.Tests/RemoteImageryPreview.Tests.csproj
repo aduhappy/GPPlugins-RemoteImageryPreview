@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AnalysisLevel>latest-recommended</AnalysisLevel>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <_ResolvedGeoPreviewerRoot>$(GeoPreviewerRoot)</_ResolvedGeoPreviewerRoot>
+    <_ResolvedGeoPreviewerRoot Condition="'$(_ResolvedGeoPreviewerRoot)' == ''">C:\Program Files\GeoPreviewer</_ResolvedGeoPreviewerRoot>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\RemoteImageryPreview\RemoteImageryPreview.csproj" />
+    <Reference Include="GeoPreviewer.PluginContracts" HintPath="$(_ResolvedGeoPreviewerRoot)\app\libraries\GeoPreviewer.PluginContracts.dll" />
+    <Reference Include="GeoPreviewer.Contracts" HintPath="$(_ResolvedGeoPreviewerRoot)\app\libraries\GeoPreviewer.Contracts.dll" />
+    <Reference Include="Avalonia.Base" HintPath="$(_ResolvedGeoPreviewerRoot)\app\libraries\Avalonia.Base.dll" />
+    <Reference Include="Avalonia.Controls" HintPath="$(_ResolvedGeoPreviewerRoot)\app\libraries\Avalonia.Controls.dll" />
+  </ItemGroup>
+</Project>

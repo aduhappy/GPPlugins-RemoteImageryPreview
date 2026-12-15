@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "category": "remote-sensing",
+  "tags": [
+    "遥感影像",
+    "卫星底图",
+    "Sentinel-2",
+    "Landsat",
+    "Esri Wayback",
+    "哥白尼"
+  ],
+  "icon": "assets/icon.svg",
+  "readme": "README.md",
+  "changelog": "CHANGELOG.md",
+  "languages": [
+    "zh-CN",
+    "en"
+  ]
+}

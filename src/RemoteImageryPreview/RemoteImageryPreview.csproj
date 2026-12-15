@@ -1,0 +1,39 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>RemoteImageryPreview</AssemblyName>
+    <RootNamespace>RemoteImageryPreview</RootNamespace>
+    <Version>0.0.8</Version>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AnalysisLevel>latest-recommended</AnalysisLevel>
+    <GenerateDependencyFile>false</GenerateDependencyFile>
+    <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
+    <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
+    <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
+    <DebugSymbols Condition="'$(Configuration)' == 'Release'">false</DebugSymbols>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <_ResolvedGeoPreviewerRoot>$(GeoPreviewerRoot)</_ResolvedGeoPreviewerRoot>
+    <_ResolvedGeoPreviewerRoot Condition="'$(_ResolvedGeoPreviewerRoot)' == ''">C:\Program Files\GeoPreviewer</_ResolvedGeoPreviewerRoot>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="GeoPreviewer.PluginContracts" HintPath="$(_ResolvedGeoPreviewerRoot)\app\libraries\GeoPreviewer.PluginContracts.dll" Private="false" />
+    <Reference Include="GeoPreviewer.Contracts" HintPath="$(_ResolvedGeoPreviewerRoot)\app\libraries\GeoPreviewer.Contracts.dll" Private="false" />
+    <Reference Include="Avalonia.Base" HintPath="$(_ResolvedGeoPreviewerRoot)\app\libraries\Avalonia.Base.dll" Private="false" />
+    <Reference Include="Avalonia.Controls" HintPath="$(_ResolvedGeoPreviewerRoot)\app\libraries\Avalonia.Controls.dll" Private="false" />
+  </ItemGroup>
+
+    <ItemGroup>
+      <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
+        <_Parameter1>RemoteImageryPreview.Tests</_Parameter1>
+      </AssemblyAttribute>
+    </ItemGroup>
+
+    <Target Name="CopyPluginManifest" AfterTargets="Build">
+    <Copy SourceFiles="plugin.json" DestinationFolder="$(TargetDir)" SkipUnchangedFiles="true" />
+  </Target>
+</Project>
