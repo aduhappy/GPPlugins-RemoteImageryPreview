@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.0.10 (2026-12-26)
+
+- **CDSE streaming tile failure diagnostics & status-bar surfacing (T6)**: Eliminated silent tile failure swallowing in `CopernicusCdseClient` (`FetchTileDetailedAsync`) via structured, pre-truncation sanitized failure classification (`AuthFailed` for 401 post-refresh / 403 / OAuth auth failure, `RateLimited` for 429, `ServerError` for 5xx, `TimeoutOrNetwork`, `InvalidResponse` for invalid PNG / decode failure, with zero leakage of `client_secret` or OAuth tokens across truncation boundaries) wired through `MainMapBasemapOverlay` (per-`StreamKey` isolation, consecutive-failure threshold = 3, 10 s throttle with immediate category-change update, auto-recovery & clean reset on source switch / disable / dispose) to `ImageryPanelControl` status bar (`⚠ CDSE 瓦片加载受阻：…`) without clobbering newer user status messages.
+- **FileGDB sparse tableId probing, GeoPreviewer 5.0.3 Z/M compatibility & isolated build guards (T5)**: Expanded `RoiResolver` `tableId` probing to `0..256` without premature break, added invalid-schema response guard (preventing fake `tableId=0` caching while preserving unnamed `row_count` fallback) and explicit `layer` retry, hardened 3D/4D Z/M coordinates, 6-element extents, and direct `coordinates` geometry parsing for GeoPreviewer `5.0.3`, and added `-Plugin`/`-DistDir` build isolation plus exact DLL + unpacked `plugin.json` privacy scanning in `build_and_pack.ps1`.
+
 ## v0.0.9 (2026-12-26)
 
 - **Source-adaptive temporal range selector (Scheme A)**: Replaced manual start/end date text inputs with a unified "时间范围" preset dropdown (`近 30 天`, `近 3 个月`, `近 6 个月`, `近 1 年`, `全部存档`, `按年份（生长季 5–10月）`, `按年份（全年）`, `自定义日期…`) with source-specific year bounds and growing-season presets; switched `哥白尼 S2 年度无云 (EOX)` to a direct target-year dropdown (`2025`–`2017`) with date-range filtering and boundary clamping in `ImageryService`; added an expandable dual Avalonia `CalendarDatePicker` for custom ranges with `start <= end` validation and full UI synchronization when auto-matching layer years or feature dates.

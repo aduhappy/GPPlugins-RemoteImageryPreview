@@ -296,6 +296,37 @@ public sealed partial class CopernicusCdseClient : IDisposable
         bool forceRefresh,
         CancellationToken cancellationToken)
     {
+        TokenAcquisitionResult result = await AcquireTokenCoreAsync(credentials, forceRefresh, cancellationToken).ConfigureAwait(false);
+        if (!string.IsNullOrWhiteSpace(result.Token))
+        {
+            return result.Token;
+        }
+
+        if (result.IsInvalidData)
+        {
+            throw new InvalidDataException(result.SafeErrorDetail ?? "哥白尼 CDSE OAuth2 响应无效。");
+        }
+
+        HttpStatusCode status = result.StatusCode ?? HttpStatusCode.InternalServerError;
+        throw new HttpRequestException(
+            $"哥白尼 CDSE OAuth2 鉴权失败 (HTTP {(int)status}): {result.SafeErrorDetail}",
+            null,
+            result.StatusCode);
+    }
+
+    private readonly record struct TokenAcquisitionResult(
+        string? Token,
+        HttpStatusCode? StatusCode = null,
+        string? SafeErrorDetail = null,
+        bool IsInvalidData = false);
+
+    private async Task<TokenAcquisitionResult> AcquireTokenCoreAsync(
+        CdseCredentials credentials,
+        bool forceRefresh,
+        CancellationToken cancellationToken,
+        string? extraRedactionToken1 = null,
+        string? extraRedactionToken2 = null)
+    {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         if (!credentials.IsConfigured)
         {
@@ -309,19 +340,20 @@ public sealed partial class CopernicusCdseClient : IDisposable
             string.Equals(_cachedCredFingerprint, fingerprint, StringComparison.Ordinal) &&
             now < _cachedTokenExpiresUtc - RefreshLeadTime)
         {
-            return _cachedToken;
+            return new TokenAcquisitionResult(_cachedToken);
         }
 
         await _tokenLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             now = _utcNow();
             if (!forceRefresh &&
                 _cachedToken is not null &&
                 string.Equals(_cachedCredFingerprint, fingerprint, StringComparison.Ordinal) &&
                 now < _cachedTokenExpiresUtc - RefreshLeadTime)
             {
-                return _cachedToken;
+                return new TokenAcquisitionResult(_cachedToken);
             }
 
             using var req = new HttpRequestMessage(HttpMethod.Post, TokenEndpoint)
@@ -339,8 +371,12 @@ public sealed partial class CopernicusCdseClient : IDisposable
             string body = await resp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
             {
-                string snippet = FormatErrorSnippet(body, 200, credentials.ClientSecret, _cachedToken);
-                throw new HttpRequestException($"哥白尼 CDSE OAuth2 鉴权失败 (HTTP {(int)resp.StatusCode}): {snippet}");
+                string snippet = FormatErrorSnippet(body, 200, credentials.ClientSecret, extraRedactionToken1, extraRedactionToken2, _cachedToken);
+                return new TokenAcquisitionResult(
+                    Token: null,
+                    StatusCode: resp.StatusCode,
+                    SafeErrorDetail: snippet,
+                    IsInvalidData: false);
             }
 
             string? token = null;
@@ -348,6 +384,15 @@ public sealed partial class CopernicusCdseClient : IDisposable
             try
             {
                 using var doc = JsonDocument.Parse(body);
+                if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                {
+                    return new TokenAcquisitionResult(
+                        Token: null,
+                        StatusCode: resp.StatusCode,
+                        SafeErrorDetail: "哥白尼 CDSE OAuth2 返回内容不是有效的 JSON 对象。",
+                        IsInvalidData: true);
+                }
+
                 if (doc.RootElement.TryGetProperty("access_token", out JsonElement tokEl) &&
                     tokEl.ValueKind == JsonValueKind.String)
                 {
@@ -365,18 +410,26 @@ public sealed partial class CopernicusCdseClient : IDisposable
             }
             catch (JsonException)
             {
-                throw new InvalidDataException("哥白尼 CDSE OAuth2 返回内容不是有效的 JSON。");
+                return new TokenAcquisitionResult(
+                    Token: null,
+                    StatusCode: resp.StatusCode,
+                    SafeErrorDetail: "哥白尼 CDSE OAuth2 返回内容不是有效的 JSON。",
+                    IsInvalidData: true);
             }
 
             if (string.IsNullOrWhiteSpace(token))
             {
-                throw new InvalidDataException("哥白尼 CDSE OAuth2 响应缺少有效的访问令牌。");
+                return new TokenAcquisitionResult(
+                    Token: null,
+                    StatusCode: resp.StatusCode,
+                    SafeErrorDetail: "哥白尼 CDSE OAuth2 响应缺少有效的访问令牌。",
+                    IsInvalidData: true);
             }
 
             _cachedToken = token;
             _cachedTokenExpiresUtc = now.AddSeconds(expiresIn);
             _cachedCredFingerprint = fingerprint;
-            return token;
+            return new TokenAcquisitionResult(token);
         }
         finally
         {
@@ -395,20 +448,51 @@ public sealed partial class CopernicusCdseClient : IDisposable
         RenderPreset preset,
         CancellationToken cancellationToken)
     {
-        if (Volatile.Read(ref _disposed) != 0 || !credentials.IsConfigured)
+        StreamingTileFetchResult result = await FetchTileDetailedAsync(
+            credentials,
+            z,
+            x,
+            y,
+            startDate,
+            endDate,
+            maxCloudCover,
+            preset,
+            cancellationToken).ConfigureAwait(false);
+        return result.IsSuccess ? result.Bytes : null;
+    }
+
+    public async Task<StreamingTileFetchResult> FetchTileDetailedAsync(
+        CdseCredentials credentials,
+        int z,
+        int x,
+        int y,
+        DateOnly startDate,
+        DateOnly endDate,
+        double maxCloudCover,
+        RenderPreset preset,
+        CancellationToken cancellationToken)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
         {
-            return null;
+            return StreamingTileFetchResult.Failure(StreamingTileFailureCategory.None, null);
         }
 
         if (z < MinZoomLevel || z > MaxZoomLevel)
         {
-            return null;
+            return StreamingTileFetchResult.Failure(StreamingTileFailureCategory.None, null);
         }
 
         long n = 1L << z;
         if (x < 0 || x >= n || y < 0 || y >= n)
         {
-            return null;
+            return StreamingTileFetchResult.Failure(StreamingTileFailureCategory.None, null);
+        }
+
+        if (!credentials.IsConfigured)
+        {
+            return StreamingTileFetchResult.Failure(
+                StreamingTileFailureCategory.AuthFailed,
+                "未配置 CDSE 密钥，请检查或重新保存 CDSE 密钥");
         }
 
         double tileMeters = (2.0 * HalfWorldMeters) / n;
@@ -428,19 +512,176 @@ public sealed partial class CopernicusCdseClient : IDisposable
             "image/png",
             preset);
 
+        string? firstToken = null;
+        string? secondToken = null;
+
         try
         {
-            byte[] bytes = await SendProcessApiAsync(credentials, payload, "image/png", cancellationToken).ConfigureAwait(false);
-            return bytes.Length >= 8 ? bytes : null;
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                bool forceRefresh = attempt > 0;
+                TokenAcquisitionResult tokenResult = await AcquireTokenCoreAsync(
+                    credentials,
+                    forceRefresh,
+                    cancellationToken,
+                    firstToken,
+                    secondToken).ConfigureAwait(false);
+
+                if (string.IsNullOrWhiteSpace(tokenResult.Token))
+                {
+                    if (tokenResult.IsInvalidData)
+                    {
+                        return StreamingTileFetchResult.Failure(
+                            StreamingTileFailureCategory.AuthFailed,
+                            "OAuth 换票失败（令牌响应无效），请检查或重新保存 CDSE 密钥");
+                    }
+
+                    return ClassifyOAuthHttpFailure(tokenResult.StatusCode);
+                }
+
+                string token = tokenResult.Token;
+                if (attempt == 0)
+                {
+                    firstToken = token;
+                }
+                else
+                {
+                    secondToken = token;
+                }
+
+                using var req = new HttpRequestMessage(HttpMethod.Post, ProcessEndpoint)
+                {
+                    Content = new StringContent(payload, Encoding.UTF8, "application/json"),
+                };
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("image/png"));
+
+                using HttpResponseMessage resp = await _http.SendAsync(
+                    req,
+                    HttpCompletionOption.ResponseHeadersRead,
+                    cancellationToken).ConfigureAwait(false);
+
+                if (resp.StatusCode == HttpStatusCode.Unauthorized && attempt == 0)
+                {
+                    continue;
+                }
+
+                if (!resp.IsSuccessStatusCode)
+                {
+                    // Never forward server free-form response body into tile diagnostics; classify strictly by HTTP status code.
+                    return ClassifyProcessHttpFailure(resp.StatusCode);
+                }
+
+                byte[] bodyBytes = await resp.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+                if (bodyBytes.Length < 8 || !PurePngEncoder.HasPngSignature(bodyBytes))
+                {
+                    return StreamingTileFetchResult.Failure(
+                        StreamingTileFailureCategory.InvalidResponse,
+                        "返回瓦片异常（非有效 PNG）");
+                }
+
+                return StreamingTileFetchResult.Success(bodyBytes);
+            }
+
+            return StreamingTileFetchResult.Failure(
+                StreamingTileFailureCategory.AuthFailed,
+                "鉴权失败（HTTP 401），请检查或重新保存 CDSE 密钥");
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
         }
-        catch
+        catch (OperationCanceledException)
         {
-            return null;
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return StreamingTileFetchResult.Failure(StreamingTileFailureCategory.None, null);
+            }
+
+            return StreamingTileFetchResult.Failure(
+                StreamingTileFailureCategory.TimeoutOrNetwork,
+                "连接超时或网络异常，将自动冷却后重试");
         }
+        catch (TimeoutException)
+        {
+            return StreamingTileFetchResult.Failure(
+                StreamingTileFailureCategory.TimeoutOrNetwork,
+                "连接超时或网络异常，将自动冷却后重试");
+        }
+        catch (CdseNotConfiguredException)
+        {
+            return StreamingTileFetchResult.Failure(
+                StreamingTileFailureCategory.AuthFailed,
+                "未配置 CDSE 密钥，请检查或重新保存 CDSE 密钥");
+        }
+        catch (HttpRequestException ex)
+        {
+            if (ex.StatusCode is HttpStatusCode status)
+            {
+                return ClassifyProcessHttpFailure(status);
+            }
+
+            return StreamingTileFetchResult.Failure(
+                StreamingTileFailureCategory.TimeoutOrNetwork,
+                "连接超时或网络异常，将自动冷却后重试");
+        }
+        catch (ObjectDisposedException)
+        {
+            return StreamingTileFetchResult.Failure(StreamingTileFailureCategory.None, null);
+        }
+        catch (Exception)
+        {
+            return StreamingTileFetchResult.Failure(
+                StreamingTileFailureCategory.Other,
+                "瓦片请求发生异常，将自动冷却后重试");
+        }
+    }
+
+    private static StreamingTileFetchResult ClassifyOAuthHttpFailure(HttpStatusCode? statusCode)
+    {
+        if (statusCode is not HttpStatusCode status)
+        {
+            return StreamingTileFetchResult.Failure(
+                StreamingTileFailureCategory.TimeoutOrNetwork,
+                "连接超时或网络异常，将自动冷却后重试");
+        }
+
+        int code = (int)status;
+        (StreamingTileFailureCategory category, string message) = status switch
+        {
+            HttpStatusCode.BadRequest or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden =>
+                (StreamingTileFailureCategory.AuthFailed, $"OAuth 换票失败（HTTP {code}），请检查或重新保存 CDSE 密钥"),
+            HttpStatusCode.TooManyRequests =>
+                (StreamingTileFailureCategory.RateLimited, "请求触发限流（HTTP 429），将自动冷却后重试"),
+            _ when code >= 500 && code <= 599 =>
+                (StreamingTileFailureCategory.ServerError, $"服务临时不可用（HTTP {code}），将自动冷却后重试"),
+            _ when code >= 400 && code <= 499 =>
+                (StreamingTileFailureCategory.InvalidResponse, $"OAuth 换票响应异常（HTTP {code}）"),
+            _ =>
+                (StreamingTileFailureCategory.Other, $"OAuth 换票异常（HTTP {code}）"),
+        };
+
+        return StreamingTileFetchResult.Failure(category, message);
+    }
+
+    private static StreamingTileFetchResult ClassifyProcessHttpFailure(HttpStatusCode status)
+    {
+        int code = (int)status;
+        (StreamingTileFailureCategory category, string message) = status switch
+        {
+            HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden =>
+                (StreamingTileFailureCategory.AuthFailed, $"鉴权失败（HTTP {code}），请检查或重新保存 CDSE 密钥"),
+            HttpStatusCode.TooManyRequests =>
+                (StreamingTileFailureCategory.RateLimited, "请求触发限流（HTTP 429），将自动冷却后重试"),
+            _ when code >= 500 && code <= 599 =>
+                (StreamingTileFailureCategory.ServerError, $"服务临时不可用（HTTP {code}），将自动冷却后重试"),
+            _ when code >= 400 && code <= 499 =>
+                (StreamingTileFailureCategory.InvalidResponse, $"返回瓦片异常（HTTP {code}）"),
+            _ =>
+                (StreamingTileFailureCategory.Other, $"瓦片请求异常（HTTP {code}）"),
+        };
+
+        return StreamingTileFetchResult.Failure(category, message);
     }
 
     public async Task<RenderedImagery> RenderPreviewAsync(
@@ -691,28 +932,7 @@ public sealed partial class CopernicusCdseClient : IDisposable
                 }
 
                 string trimmed = secret.Trim();
-                text = text.Replace(trimmed, "[REDACTED]", StringComparison.Ordinal);
-
-                string uriEscaped = Uri.EscapeDataString(trimmed);
-                if (!string.Equals(uriEscaped, trimmed, StringComparison.Ordinal))
-                {
-                    text = text.Replace(uriEscaped, "[REDACTED]", StringComparison.Ordinal);
-                }
-
-                string jsonEscaped = JsonEncodedText.Encode(trimmed).ToString();
-                if (!string.Equals(jsonEscaped, trimmed, StringComparison.Ordinal))
-                {
-                    text = text.Replace(jsonEscaped, "[REDACTED]", StringComparison.Ordinal);
-                }
-
-                string slashQuoteEscaped = trimmed
-                    .Replace("\\", "\\\\", StringComparison.Ordinal)
-                    .Replace("\"", "\\\"", StringComparison.Ordinal);
-                if (!string.Equals(slashQuoteEscaped, trimmed, StringComparison.Ordinal) &&
-                    !string.Equals(slashQuoteEscaped, jsonEscaped, StringComparison.Ordinal))
-                {
-                    text = text.Replace(slashQuoteEscaped, "[REDACTED]", StringComparison.Ordinal);
-                }
+                text = RedactSecretWithEquivalentEncodings(text, trimmed);
             }
         }
 
@@ -721,6 +941,179 @@ public sealed partial class CopernicusCdseClient : IDisposable
         text = JsonSecretFieldRegex().Replace(text, "$1\"[REDACTED]\"");
         text = KeyValueSecretRegex().Replace(text, "$1[REDACTED]");
         return text;
+    }
+
+    private static string RedactSecretWithEquivalentEncodings(string text, string trimmedSecret)
+    {
+        if (string.IsNullOrEmpty(text) || string.IsNullOrEmpty(trimmedSecret))
+        {
+            return text;
+        }
+
+        text = text.Replace(trimmedSecret, "[REDACTED]", StringComparison.Ordinal);
+
+        string uriEscapedUpper = Uri.EscapeDataString(trimmedSecret);
+        if (!string.Equals(uriEscapedUpper, trimmedSecret, StringComparison.Ordinal))
+        {
+            text = text.Replace(uriEscapedUpper, "[REDACTED]", StringComparison.Ordinal);
+            string uriEscapedLower = LowercasePercentHex(uriEscapedUpper);
+            if (!string.Equals(uriEscapedLower, uriEscapedUpper, StringComparison.Ordinal))
+            {
+                text = text.Replace(uriEscapedLower, "[REDACTED]", StringComparison.Ordinal);
+            }
+        }
+
+        string jsonEscaped = JsonEncodedText.Encode(trimmedSecret).ToString();
+        if (!string.Equals(jsonEscaped, trimmedSecret, StringComparison.Ordinal))
+        {
+            text = text.Replace(jsonEscaped, "[REDACTED]", StringComparison.Ordinal);
+        }
+
+        string slashQuoteEscaped = trimmedSecret
+            .Replace("\\", "\\\\", StringComparison.Ordinal)
+            .Replace("\"", "\\\"", StringComparison.Ordinal)
+            .Replace("/", "\\/", StringComparison.Ordinal);
+        if (!string.Equals(slashQuoteEscaped, trimmedSecret, StringComparison.Ordinal) &&
+            !string.Equals(slashQuoteEscaped, jsonEscaped, StringComparison.Ordinal))
+        {
+            text = text.Replace(slashQuoteEscaped, "[REDACTED]", StringComparison.Ordinal);
+        }
+
+        if (trimmedSecret.Length <= 512)
+        {
+            try
+            {
+                string pattern = BuildEncodingEquivalentSecretPattern(trimmedSecret);
+                text = Regex.Replace(text, pattern, "[REDACTED]", RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(250));
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                // Fall back to direct replacements above if an adversarial input hits timeout.
+            }
+        }
+
+        return text;
+    }
+
+    private static string LowercasePercentHex(string uriEncoded)
+    {
+        if (!uriEncoded.Contains('%', StringComparison.Ordinal))
+        {
+            return uriEncoded;
+        }
+
+        char[] chars = uriEncoded.ToCharArray();
+        for (int i = 0; i + 2 < chars.Length; i++)
+        {
+            if (chars[i] == '%')
+            {
+                chars[i + 1] = char.ToLowerInvariant(chars[i + 1]);
+                chars[i + 2] = char.ToLowerInvariant(chars[i + 2]);
+                i += 2;
+            }
+        }
+
+        return new string(chars);
+    }
+
+    private static string BuildEncodingEquivalentSecretPattern(string secret)
+    {
+        var sb = new StringBuilder(secret.Length * 24);
+        foreach (char c in secret)
+        {
+            AppendCharEncodingEquivalents(sb, c);
+        }
+
+        return sb.ToString();
+    }
+
+    private static void AppendCharEncodingEquivalents(StringBuilder sb, char c)
+    {
+        var alts = new List<string>(8);
+
+        // Put longer escape sequences before single-character literal to keep matching deterministic and fast.
+        switch (c)
+        {
+            case '/':
+                alts.Add(@"\\{1,2}/");
+                break;
+            case '\\':
+                alts.Add(@"\\{2,4}");
+                break;
+            case '"':
+                alts.Add(@"\\{1,2}""");
+                break;
+            case '\b':
+                alts.Add(@"\\{1,2}b");
+                break;
+            case '\f':
+                alts.Add(@"\\{1,2}f");
+                break;
+            case '\n':
+                alts.Add(@"\\{1,2}n");
+                break;
+            case '\r':
+                alts.Add(@"\\{1,2}r");
+                break;
+            case '\t':
+                alts.Add(@"\\{1,2}t");
+                break;
+            case '&':
+                alts.Add("&amp;");
+                break;
+        }
+
+        string hex4 = ((int)c).ToString("X4", CultureInfo.InvariantCulture);
+        alts.Add(@"\\{1,2}u" + BuildCaseInsensitiveHexPattern(hex4));
+
+        byte[] utf8 = Encoding.UTF8.GetBytes([c]);
+        var pct = new StringBuilder(utf8.Length * 12);
+        foreach (byte b in utf8)
+        {
+            pct.Append("%(?:25)?");
+            pct.Append(BuildCaseInsensitiveHexPattern(b.ToString("X2", CultureInfo.InvariantCulture)));
+        }
+
+        alts.Add(pct.ToString());
+
+        if (c == ' ')
+        {
+            alts.Add(@"\+");
+        }
+
+        alts.Add(Regex.Escape(c.ToString()));
+
+        sb.Append("(?:");
+        for (int i = 0; i < alts.Count; i++)
+        {
+            if (i > 0)
+            {
+                sb.Append('|');
+            }
+
+            sb.Append(alts[i]);
+        }
+
+        sb.Append(')');
+    }
+
+    private static string BuildCaseInsensitiveHexPattern(string upperHex)
+    {
+        var sb = new StringBuilder(upperHex.Length * 4);
+        foreach (char h in upperHex)
+        {
+            if (h is >= 'A' and <= 'F')
+            {
+                char lower = (char)(h + ('a' - 'A'));
+                sb.Append('[').Append(h).Append(lower).Append(']');
+            }
+            else
+            {
+                sb.Append(h);
+            }
+        }
+
+        return sb.ToString();
     }
 
     internal static string FormatErrorSnippet(string? rawBody, int maxLength, params string?[] secrets)
@@ -870,14 +1263,17 @@ public sealed partial class CopernicusCdseClient : IDisposable
             if (!resp.IsSuccessStatusCode)
             {
                 string rawErr = Encoding.UTF8.GetString(bodyBytes);
-                string safeErr = FormatErrorSnippet(rawErr, 240, credentials.ClientSecret, firstToken, secondToken, _cachedToken);
-                throw new HttpRequestException($"哥白尼 CDSE Process API 请求失败 (HTTP {(int)resp.StatusCode}): {safeErr}");
+                string safeErr = FormatErrorSnippet(rawErr, 240, credentials.ClientSecret, firstToken, secondToken, Volatile.Read(ref _cachedToken));
+                throw new HttpRequestException(
+                    $"哥白尼 CDSE Process API 请求失败 (HTTP {(int)resp.StatusCode}): {safeErr}",
+                    null,
+                    resp.StatusCode);
             }
 
             return bodyBytes;
         }
 
-        throw new HttpRequestException("哥白尼 CDSE Process API 鉴权失败 (HTTP 401)。");
+        throw new HttpRequestException("哥白尼 CDSE Process API 鉴权失败 (HTTP 401)。", null, HttpStatusCode.Unauthorized);
     }
 
     private static string ComputeCredentialFingerprint(CdseCredentials creds)

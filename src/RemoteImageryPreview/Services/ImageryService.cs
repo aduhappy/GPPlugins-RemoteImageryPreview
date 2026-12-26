@@ -177,7 +177,8 @@ public sealed class ImageryService : IDisposable
                 MinZoom: CopernicusCdseClient.MinZoomLevel,
                 MaxZoom: CopernicusCdseClient.MaxZoomLevel,
                 UrlTemplate: null,
-                CustomTileFetcher: (z, x, y, ct) => cdse.FetchTileAsync(GetCdseCredentials(), z, x, y, startDate, endDate, maxCloud, preset, ct));
+                CustomTileFetcher: (z, x, y, ct) => cdse.FetchTileAsync(GetCdseCredentials(), z, x, y, startDate, endDate, maxCloud, preset, ct),
+                CustomTileResultFetcher: (z, x, y, ct) => cdse.FetchTileDetailedAsync(GetCdseCredentials(), z, x, y, startDate, endDate, maxCloud, preset, ct));
         }
 
         return null;
@@ -347,7 +348,7 @@ public sealed class ImageryService : IDisposable
         {
             Timeout = TimeSpan.FromSeconds(45),
         };
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("GeoPreviewer-RemoteImageryPreview/0.0.9");
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("GeoPreviewer-RemoteImageryPreview/0.0.10");
         _ownedHttpClient = client;
         return client;
     }

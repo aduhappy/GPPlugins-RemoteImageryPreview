@@ -32,8 +32,11 @@ public sealed class MainMapBasemapOverlay : IDisposable
     private const int MaxConcurrentFetches = 6;
     private const int MaxWarpEdgePx = 1280;
     private static readonly TimeSpan DefaultFailedTileCooldown = TimeSpan.FromSeconds(7);
+    internal const int DefaultConsecutiveFailureThreshold = 3;
+    internal static readonly TimeSpan DefaultDiagnosticThrottleWindow = TimeSpan.FromSeconds(10);
 
     private readonly record struct TileKey(string StreamKey, int Z, int X, int Y);
+    private readonly record struct InFlightKey(TileKey Tile, long StreamGeneration);
 
     private sealed class CachedTile
     {
@@ -89,12 +92,14 @@ public sealed class MainMapBasemapOverlay : IDisposable
     private readonly Action<Action>? _uiDispatcherOverride;
     private readonly Func<DateTimeOffset> _utcNow;
     private readonly TimeSpan _failedTileCooldown;
+    private readonly int _consecutiveFailureThreshold;
+    private readonly TimeSpan _diagnosticThrottleWindow;
     private readonly CancellationTokenSource _lifetimeCts;
     private readonly CancellationSlot _warpSlot;
     private readonly SemaphoreSlim _fetchGate = new(MaxConcurrentFetches, MaxConcurrentFetches);
     private readonly ConcurrentDictionary<TileKey, CachedTile> _tileCache = new();
     private readonly ConcurrentDictionary<TileKey, long> _failedTiles = new();
-    private readonly ConcurrentDictionary<TileKey, byte> _inFlight = new();
+    private readonly ConcurrentDictionary<InFlightKey, byte> _inFlight = new();
     private readonly object _stateLock = new();
     private readonly object _bitmapLock = new();
     private readonly object _warpSync = new();
@@ -104,7 +109,18 @@ public sealed class MainMapBasemapOverlay : IDisposable
     private double _opacity = 1.0;
 
     private StreamingTileSource? _streamingSource;
+    private long _streamGeneration;
+    private long _diagnosticSequence;
     private string? _knownCrsWkt;
+    private string? _diagStreamKey;
+    private int _consecutiveFailures;
+    private bool _activeDiagShown;
+    private bool _diagEmittedInCurrentGen;
+    private StreamingDiagnosticNotification? _activeDiagnostic;
+    private StreamingTileFailureCategory _lastDiagCategory;
+    private long _lastDiagSentUtcTicks;
+
+    public event Action<StreamingDiagnosticNotification>? StreamingDiagnosticChanged;
 
     private long _tileCacheVersion;
     private long _snapshotRevision;
@@ -185,6 +201,93 @@ public sealed class MainMapBasemapOverlay : IDisposable
         }
     }
 
+    internal int ConsecutiveStreamFailureCount
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _consecutiveFailures;
+            }
+        }
+    }
+
+    internal bool HasActiveStreamDiagnostic
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _activeDiagShown;
+            }
+        }
+    }
+
+    internal long CurrentStreamGeneration => Volatile.Read(ref _streamGeneration);
+
+    public bool IsDiagnosticStillCurrent(StreamingDiagnosticNotification diagnostic)
+    {
+        ArgumentNullException.ThrowIfNull(diagnostic);
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return false;
+        }
+
+        lock (_stateLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return false;
+            }
+
+            if (diagnostic.Kind == StreamingDiagnosticKind.Failure)
+            {
+                return _enabled &&
+                       _activeDiagShown &&
+                       _activeDiagnostic is not null &&
+                       _streamingSource is not null &&
+                       string.Equals(_streamingSource.StreamKey, diagnostic.StreamKey, StringComparison.Ordinal) &&
+                       _streamGeneration == diagnostic.StreamGeneration &&
+                       _activeDiagnostic.Sequence == diagnostic.Sequence;
+            }
+
+            if (diagnostic.Kind == StreamingDiagnosticKind.Recovered)
+            {
+                return !_activeDiagShown &&
+                       _streamingSource is not null &&
+                       string.Equals(_streamingSource.StreamKey, diagnostic.StreamKey, StringComparison.Ordinal) &&
+                       _streamGeneration == diagnostic.StreamGeneration &&
+                       _diagnosticSequence == diagnostic.Sequence;
+            }
+
+            return !_activeDiagShown && _diagnosticSequence >= diagnostic.Sequence;
+        }
+    }
+
+    public StreamingDiagnosticNotification? TryGetActiveStreamingDiagnostic()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return null;
+        }
+
+        lock (_stateLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0 ||
+                !_enabled ||
+                !_activeDiagShown ||
+                _activeDiagnostic is null ||
+                _streamingSource is null ||
+                !string.Equals(_streamingSource.StreamKey, _activeDiagnostic.StreamKey, StringComparison.Ordinal) ||
+                _streamGeneration != _activeDiagnostic.StreamGeneration)
+            {
+                return null;
+            }
+
+            return _activeDiagnostic;
+        }
+    }
+
     internal long CurrentSnapshotRevision => Volatile.Read(ref _snapshotRevision);
 
     public static string FormatTileUrl(string template, int z, int x, int y)
@@ -248,13 +351,17 @@ public sealed class MainMapBasemapOverlay : IDisposable
         ImageryService service,
         Action<Action>? uiDispatcherOverride,
         Func<DateTimeOffset>? utcNowProvider = null,
-        TimeSpan? failedTileCooldown = null)
+        TimeSpan? failedTileCooldown = null,
+        int? consecutiveFailureThreshold = null,
+        TimeSpan? diagnosticThrottleWindow = null)
     {
         ArgumentNullException.ThrowIfNull(context);
         _service = service ?? throw new ArgumentNullException(nameof(service));
         _uiDispatcherOverride = uiDispatcherOverride;
         _utcNow = utcNowProvider ?? (() => DateTimeOffset.UtcNow);
         _failedTileCooldown = failedTileCooldown is { Ticks: > 0 } cd ? cd : DefaultFailedTileCooldown;
+        _consecutiveFailureThreshold = Math.Max(1, consecutiveFailureThreshold ?? DefaultConsecutiveFailureThreshold);
+        _diagnosticThrottleWindow = diagnosticThrottleWindow is { Ticks: >= 0 } tw ? tw : DefaultDiagnosticThrottleWindow;
         _mapExt = context as IMapExtensions;
         _lifetimeCts = CancellationTokenSource.CreateLinkedTokenSource(context.Stopping);
         _warpSlot = new CancellationSlot(_lifetimeCts.Token);
@@ -267,9 +374,24 @@ public sealed class MainMapBasemapOverlay : IDisposable
             return;
         }
 
-        bool hadAny = !_failedTiles.IsEmpty;
-        _failedTiles.Clear();
-        if (hadAny && IsEnabled)
+        bool hadAny;
+        StreamingDiagnosticNotification? clearedDiag;
+        bool isEnabled;
+        lock (_stateLock)
+        {
+            hadAny = !_failedTiles.IsEmpty;
+            Interlocked.Increment(ref _streamGeneration);
+            _failedTiles.Clear();
+            clearedDiag = ResetStreamDiagnosticLocked(emitClearedNotification: true);
+            isEnabled = _enabled;
+        }
+
+        if (clearedDiag is not null)
+        {
+            EmitStreamingDiagnostic(clearedDiag, expectedGeneration: null);
+        }
+
+        if (hadAny && isEnabled)
         {
             RequestMapInvalidate();
         }
@@ -297,6 +419,7 @@ public sealed class MainMapBasemapOverlay : IDisposable
 
         IDisposable? toDisposeReg = null;
         bool shouldClearWarped = false;
+        StreamingDiagnosticNotification? clearedDiag = null;
 
         lock (_stateLock)
         {
@@ -315,7 +438,15 @@ public sealed class MainMapBasemapOverlay : IDisposable
                 toDisposeReg = _registration;
                 _registration = null;
                 shouldClearWarped = true;
+                Interlocked.Increment(ref _streamGeneration);
+                _failedTiles.Clear();
+                clearedDiag = ResetStreamDiagnosticLocked(emitClearedNotification: true);
             }
+        }
+
+        if (clearedDiag is not null)
+        {
+            EmitStreamingDiagnostic(clearedDiag, expectedGeneration: null);
         }
 
         if (shouldClearWarped)
@@ -370,21 +501,33 @@ public sealed class MainMapBasemapOverlay : IDisposable
         bool contentChanged;
         bool isEnabled;
         bool clearSnapshot = false;
+        StreamingDiagnosticNotification? clearedDiag = null;
         lock (_stateLock)
         {
             contentChanged = !AreSameStreamingSource(_streamingSource, normalized);
             _streamingSource = normalized;
-            if (contentChanged && normalized is not null)
+            if (contentChanged)
             {
-                _snapshotRgb = null;
-                _snapshotWgsBbox = null;
-                _snapshotCrs = null;
-                _snapshotProjectedExtent = null;
-                _snapshotProjectedCrs = null;
-                clearSnapshot = true;
+                Interlocked.Increment(ref _streamGeneration);
+                _failedTiles.Clear();
+                clearedDiag = ResetStreamDiagnosticLocked(emitClearedNotification: true);
+                if (normalized is not null)
+                {
+                    _snapshotRgb = null;
+                    _snapshotWgsBbox = null;
+                    _snapshotCrs = null;
+                    _snapshotProjectedExtent = null;
+                    _snapshotProjectedCrs = null;
+                    clearSnapshot = true;
+                }
             }
 
             isEnabled = _enabled;
+        }
+
+        if (clearedDiag is not null)
+        {
+            EmitStreamingDiagnostic(clearedDiag, expectedGeneration: null);
         }
 
         if (clearSnapshot)
@@ -404,7 +547,6 @@ public sealed class MainMapBasemapOverlay : IDisposable
 
         if (contentChanged)
         {
-            _failedTiles.Clear();
             CancelAndResetWarpState();
             if (isEnabled)
             {
@@ -429,6 +571,7 @@ public sealed class MainMapBasemapOverlay : IDisposable
 
         bool hadContent;
         bool isEnabled;
+        StreamingDiagnosticNotification? clearedDiag;
         lock (_stateLock)
         {
             hadContent = _streamingSource is not null ||
@@ -436,12 +579,20 @@ public sealed class MainMapBasemapOverlay : IDisposable
                          _snapshotWgsBbox.HasValue ||
                          _snapshotProjectedExtent.HasValue;
             _streamingSource = null;
+            Interlocked.Increment(ref _streamGeneration);
+            _failedTiles.Clear();
             _snapshotRgb = null;
             _snapshotWgsBbox = null;
             _snapshotCrs = null;
             _snapshotProjectedExtent = null;
             _snapshotProjectedCrs = null;
+            clearedDiag = ResetStreamDiagnosticLocked(emitClearedNotification: true);
             isEnabled = _enabled;
+        }
+
+        if (clearedDiag is not null)
+        {
+            EmitStreamingDiagnostic(clearedDiag, expectedGeneration: null);
         }
 
         Bitmap? staleSnapBmp;
@@ -456,7 +607,6 @@ public sealed class MainMapBasemapOverlay : IDisposable
             RunOnUiOrDirect(staleSnapBmp.Dispose);
         }
 
-        _failedTiles.Clear();
         CancelAndResetWarpState();
         if ((hadContent || staleSnapBmp is not null) && isEnabled)
         {
@@ -480,7 +630,8 @@ public sealed class MainMapBasemapOverlay : IDisposable
                a.MinZoom == b.MinZoom &&
                a.MaxZoom == b.MaxZoom &&
                string.Equals(a.UrlTemplate, b.UrlTemplate, StringComparison.Ordinal) &&
-               (a.CustomTileFetcher is not null) == (b.CustomTileFetcher is not null);
+               (a.CustomTileFetcher is not null) == (b.CustomTileFetcher is not null) &&
+               (a.CustomTileResultFetcher is not null) == (b.CustomTileResultFetcher is not null);
     }
 
     public void SetActiveScene(ImageryScene? scene)
@@ -543,11 +694,18 @@ public sealed class MainMapBasemapOverlay : IDisposable
         string crs = rendered.Crs;
 
         bool isEnabledOnCall;
+        StreamingDiagnosticNotification? clearedDiag;
         lock (_stateLock)
         {
             if (Volatile.Read(ref _disposed) != 0)
             {
                 return;
+            }
+
+            if (_streamingSource is not null)
+            {
+                Interlocked.Increment(ref _streamGeneration);
+                _failedTiles.Clear();
             }
 
             _streamingSource = null;
@@ -556,7 +714,13 @@ public sealed class MainMapBasemapOverlay : IDisposable
             _snapshotProjectedExtent = projectedExtent;
             _snapshotProjectedCrs = projectedCrs;
             _snapshotRgb = null;
+            clearedDiag = ResetStreamDiagnosticLocked(emitClearedNotification: true);
             isEnabledOnCall = _enabled;
+        }
+
+        if (clearedDiag is not null)
+        {
+            EmitStreamingDiagnostic(clearedDiag, expectedGeneration: null);
         }
 
         // Immediately clear any prior snapshot/warped frame so a new period never flashes the previous period.
@@ -1350,15 +1514,35 @@ public sealed class MainMapBasemapOverlay : IDisposable
 
     private void ScheduleTileFetch(TileKey key, StreamingTileSource stream)
     {
-        if (Volatile.Read(ref _disposed) != 0 || IsTileInFailureCooldown(key) || !_inFlight.TryAdd(key, 0))
+        if (Volatile.Read(ref _disposed) != 0)
         {
             return;
         }
 
-        string? url = stream.CustomTileFetcher is null && !string.IsNullOrWhiteSpace(stream.UrlTemplate)
+        long capturedGeneration;
+        lock (_stateLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0 ||
+                _streamingSource is null ||
+                !string.Equals(_streamingSource.StreamKey, key.StreamKey, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            capturedGeneration = _streamGeneration;
+        }
+
+        var inFlightKey = new InFlightKey(key, capturedGeneration);
+        if (IsTileInFailureCooldown(key) || !_inFlight.TryAdd(inFlightKey, 0))
+        {
+            return;
+        }
+
+        Func<int, int, int, CancellationToken, Task<StreamingTileFetchResult>>? customResultFetcher = stream.CustomTileResultFetcher;
+        Func<int, int, int, CancellationToken, Task<byte[]?>>? customFetcher = customResultFetcher is null ? stream.CustomTileFetcher : null;
+        string? url = customResultFetcher is null && customFetcher is null && !string.IsNullOrWhiteSpace(stream.UrlTemplate)
             ? FormatTileUrl(stream.UrlTemplate, key.Z, key.X, key.Y)
             : null;
-        Func<int, int, int, CancellationToken, Task<byte[]?>>? customFetcher = stream.CustomTileFetcher;
 
         _ = Task.Run(async () =>
         {
@@ -1367,8 +1551,57 @@ public sealed class MainMapBasemapOverlay : IDisposable
             {
                 await _fetchGate.WaitAsync(_lifetimeCts.Token).ConfigureAwait(false);
                 acquired = true;
-                if (Volatile.Read(ref _disposed) != 0)
+                if (!IsStreamGenerationCurrent(key.StreamKey, capturedGeneration))
                 {
+                    return;
+                }
+
+                if (customResultFetcher is not null)
+                {
+                    StreamingTileFetchResult fetchResult = await customResultFetcher(key.Z, key.X, key.Y, _lifetimeCts.Token).ConfigureAwait(false);
+                    if (!IsStreamGenerationCurrent(key.StreamKey, capturedGeneration))
+                    {
+                        return;
+                    }
+
+                    if (fetchResult.IsSuccess)
+                    {
+                        DecodedRgbImage? decoded = null;
+                        if (fetchResult.Bytes is { Length: >= 8 })
+                        {
+                            try
+                            {
+                                decoded = WicImageDecoder.DecodeToRgb24(fetchResult.Bytes);
+                            }
+                            catch
+                            {
+                                decoded = null;
+                            }
+                        }
+
+                        if (decoded.HasValue)
+                        {
+                            _ = TryCommitDecodedTile(key, capturedGeneration, decoded.Value, recordStreamDiagnostic: true);
+                        }
+                        else
+                        {
+                            RecordTileFailureWithDiagnostic(
+                                key,
+                                capturedGeneration,
+                                StreamingTileFailureCategory.InvalidResponse,
+                                "返回瓦片解码失败");
+                        }
+                    }
+                    else
+                    {
+                        string? message = fetchResult.FailureCategory != StreamingTileFailureCategory.None
+                            ? (string.IsNullOrWhiteSpace(fetchResult.DiagnosticMessage)
+                                ? GetDefaultFailureMessage(fetchResult.FailureCategory)
+                                : fetchResult.DiagnosticMessage)
+                            : null;
+                        RecordTileFailureWithDiagnostic(key, capturedGeneration, fetchResult.FailureCategory, message);
+                    }
+
                     return;
                 }
 
@@ -1377,52 +1610,71 @@ public sealed class MainMapBasemapOverlay : IDisposable
                     : !string.IsNullOrWhiteSpace(url)
                         ? await _service.TryFetchTileBytesAsync(url, _lifetimeCts.Token).ConfigureAwait(false)
                         : null;
-                if (Volatile.Read(ref _disposed) != 0)
+                if (!IsStreamGenerationCurrent(key.StreamKey, capturedGeneration))
                 {
                     return;
                 }
 
-                DecodedRgbImage? decoded = null;
+                DecodedRgbImage? legacyDecoded = null;
                 if (bytes is { Length: >= 8 })
                 {
                     try
                     {
-                        decoded = WicImageDecoder.DecodeToRgb24(bytes);
+                        legacyDecoded = WicImageDecoder.DecodeToRgb24(bytes);
                     }
                     catch
                     {
-                        decoded = null;
+                        legacyDecoded = null;
                     }
                 }
 
-                if (decoded.HasValue)
+                if (legacyDecoded.HasValue)
                 {
-                    StoreCachedTile(key, decoded.Value);
-                    Interlocked.Increment(ref _tileCacheVersion);
-                    if (IsEnabled)
-                    {
-                        RequestMapInvalidate();
-                    }
+                    _ = TryCommitDecodedTile(key, capturedGeneration, legacyDecoded.Value, recordStreamDiagnostic: false);
                 }
                 else
                 {
                     // Never cache null-pixel entries into _tileCache; record bounded short cooldown for automatic retry.
-                    RecordTileFailure(key);
+                    TryRecordTileFailureIfCurrent(key, capturedGeneration);
                 }
             }
             catch (OperationCanceledException)
             {
+                if (IsLifetimeCanceled() || !IsStreamGenerationCurrent(key.StreamKey, capturedGeneration))
+                {
+                    return;
+                }
+
+                if (customResultFetcher is not null)
+                {
+                    RecordTileFailureWithDiagnostic(
+                        key,
+                        capturedGeneration,
+                        StreamingTileFailureCategory.TimeoutOrNetwork,
+                        "连接超时或网络异常，将自动冷却后重试");
+                }
             }
             catch
             {
-                if (Volatile.Read(ref _disposed) == 0)
+                if (IsStreamGenerationCurrent(key.StreamKey, capturedGeneration))
                 {
-                    RecordTileFailure(key);
+                    if (customResultFetcher is not null)
+                    {
+                        RecordTileFailureWithDiagnostic(
+                            key,
+                            capturedGeneration,
+                            StreamingTileFailureCategory.Other,
+                            "瓦片加载发生异常，将自动冷却后重试");
+                    }
+                    else
+                    {
+                        TryRecordTileFailureIfCurrent(key, capturedGeneration);
+                    }
                 }
             }
             finally
             {
-                _inFlight.TryRemove(key, out _);
+                _inFlight.TryRemove(inFlightKey, out _);
                 if (acquired)
                 {
                     try
@@ -1435,6 +1687,199 @@ public sealed class MainMapBasemapOverlay : IDisposable
                 }
             }
         });
+    }
+
+    private bool IsStreamGenerationCurrent(string streamKey, long expectedGeneration)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || string.IsNullOrWhiteSpace(streamKey))
+        {
+            return false;
+        }
+
+        lock (_stateLock)
+        {
+            return Volatile.Read(ref _disposed) == 0 &&
+                   _streamGeneration == expectedGeneration &&
+                   _streamingSource is not null &&
+                   string.Equals(_streamingSource.StreamKey, streamKey, StringComparison.Ordinal);
+        }
+    }
+
+    private bool IsLifetimeCanceled()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return true;
+        }
+
+        try
+        {
+            return _lifetimeCts.IsCancellationRequested;
+        }
+        catch (ObjectDisposedException)
+        {
+            return true;
+        }
+    }
+
+    private static string GetDefaultFailureMessage(StreamingTileFailureCategory category) =>
+        category switch
+        {
+            StreamingTileFailureCategory.AuthFailed => "CDSE 凭据认证失败或权限不足，请检查并重新验证凭据",
+            StreamingTileFailureCategory.RateLimited => "CDSE 请求过于频繁（429），将自动冷却后重试",
+            StreamingTileFailureCategory.ServerError => "CDSE 服务端暂不可用，将自动冷却后重试",
+            StreamingTileFailureCategory.TimeoutOrNetwork => "连接超时或网络异常，将自动冷却后重试",
+            StreamingTileFailureCategory.InvalidResponse => "返回瓦片内容无效或解码失败",
+            _ => "瓦片加载受阻，将自动冷却后重试",
+        };
+
+    private bool TryRecordTileFailureIfCurrent(TileKey key, long expectedGeneration)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || string.IsNullOrWhiteSpace(key.StreamKey))
+        {
+            return false;
+        }
+
+        lock (_stateLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0 ||
+                _streamGeneration != expectedGeneration ||
+                _streamingSource is null ||
+                !string.Equals(_streamingSource.StreamKey, key.StreamKey, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            RecordTileFailureLocked(key);
+            return true;
+        }
+    }
+
+    private void RecordTileFailureWithDiagnostic(
+        TileKey key,
+        long expectedGeneration,
+        StreamingTileFailureCategory category,
+        string? message)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || string.IsNullOrWhiteSpace(key.StreamKey))
+        {
+            return;
+        }
+
+        StreamingDiagnosticNotification? notification = null;
+        lock (_stateLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0 ||
+                _streamGeneration != expectedGeneration ||
+                _streamingSource is null ||
+                !string.Equals(_streamingSource.StreamKey, key.StreamKey, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            RecordTileFailureLocked(key);
+
+            if (!_enabled || category == StreamingTileFailureCategory.None)
+            {
+                return;
+            }
+
+            if (!string.Equals(_diagStreamKey, key.StreamKey, StringComparison.Ordinal))
+            {
+                _diagStreamKey = key.StreamKey;
+                _consecutiveFailures = 0;
+                _activeDiagShown = false;
+                _diagEmittedInCurrentGen = false;
+                _activeDiagnostic = null;
+                _lastDiagCategory = StreamingTileFailureCategory.None;
+                _lastDiagSentUtcTicks = 0;
+            }
+
+            _consecutiveFailures++;
+            long nowUtcTicks = _utcNow().UtcTicks;
+            if (_consecutiveFailures >= _consecutiveFailureThreshold &&
+                (!_activeDiagShown ||
+                 category != _lastDiagCategory ||
+                 (nowUtcTicks - _lastDiagSentUtcTicks) >= _diagnosticThrottleWindow.Ticks))
+            {
+                long seq = Interlocked.Increment(ref _diagnosticSequence);
+                _activeDiagShown = true;
+                _diagEmittedInCurrentGen = true;
+                _lastDiagCategory = category;
+                _lastDiagSentUtcTicks = nowUtcTicks;
+                notification = new StreamingDiagnosticNotification(
+                    key.StreamKey,
+                    StreamingDiagnosticKind.Failure,
+                    category,
+                    message,
+                    _consecutiveFailures,
+                    expectedGeneration,
+                    seq);
+                _activeDiagnostic = notification;
+            }
+        }
+
+        if (notification is not null)
+        {
+            EmitStreamingDiagnostic(notification, expectedGeneration);
+        }
+    }
+
+    private StreamingDiagnosticNotification? ResetStreamDiagnosticLocked(bool emitClearedNotification)
+    {
+        string? prevKey = _diagStreamKey;
+        bool hadEmittedDiagnostic = _activeDiagShown || _diagEmittedInCurrentGen;
+        long seq = Interlocked.Increment(ref _diagnosticSequence);
+        long currentGen = Volatile.Read(ref _streamGeneration);
+        _diagStreamKey = null;
+        _consecutiveFailures = 0;
+        _activeDiagShown = false;
+        _diagEmittedInCurrentGen = false;
+        _activeDiagnostic = null;
+        _lastDiagCategory = StreamingTileFailureCategory.None;
+        _lastDiagSentUtcTicks = 0;
+
+        if (emitClearedNotification && hadEmittedDiagnostic && !string.IsNullOrWhiteSpace(prevKey))
+        {
+            return new StreamingDiagnosticNotification(
+                prevKey,
+                StreamingDiagnosticKind.Cleared,
+                StreamingTileFailureCategory.None,
+                null,
+                0,
+                currentGen,
+                seq);
+        }
+
+        return null;
+    }
+
+    private void EmitStreamingDiagnostic(StreamingDiagnosticNotification notification, long? expectedGeneration)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        if (expectedGeneration.HasValue && Volatile.Read(ref _streamGeneration) != expectedGeneration.Value)
+        {
+            return;
+        }
+
+        Action<StreamingDiagnosticNotification>? handler = StreamingDiagnosticChanged;
+        if (handler is null || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            handler(notification);
+        }
+        catch
+        {
+            // Never let subscriber exceptions disrupt background tile fetching or state transitions.
+        }
     }
 
     private bool IsTileInFailureCooldown(TileKey key)
@@ -1453,7 +1898,7 @@ public sealed class MainMapBasemapOverlay : IDisposable
         return false;
     }
 
-    private void RecordTileFailure(TileKey key)
+    private void RecordTileFailureLocked(TileKey key)
     {
         long nowTicks = _utcNow().UtcTicks;
         long retryAfterTicks = nowTicks + _failedTileCooldown.Ticks;
@@ -1490,8 +1935,17 @@ public sealed class MainMapBasemapOverlay : IDisposable
         }
     }
 
-    private void StoreCachedTile(TileKey key, DecodedRgbImage decoded)
+    private bool TryCommitDecodedTile(
+        TileKey key,
+        long expectedGeneration,
+        DecodedRgbImage decoded,
+        bool recordStreamDiagnostic)
     {
+        if (Volatile.Read(ref _disposed) != 0 || string.IsNullOrWhiteSpace(key.StreamKey))
+        {
+            return false;
+        }
+
         var nextEntry = new CachedTile
         {
             Rgb = decoded,
@@ -1499,24 +1953,61 @@ public sealed class MainMapBasemapOverlay : IDisposable
         };
 
         List<Bitmap>? replacedBitmaps = null;
-        _tileCache.AddOrUpdate(
-            key,
-            nextEntry,
-            (_, existing) =>
+        StreamingDiagnosticNotification? notification = null;
+        bool shouldInvalidate;
+
+        lock (_stateLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0 ||
+                _streamGeneration != expectedGeneration ||
+                _streamingSource is null ||
+                !string.Equals(_streamingSource.StreamKey, key.StreamKey, StringComparison.Ordinal))
             {
-                lock (_bitmapLock)
+                return false;
+            }
+
+            _tileCache.AddOrUpdate(
+                key,
+                nextEntry,
+                (_, existing) =>
                 {
-                    if (existing.Bitmap is { } oldBmp)
+                    lock (_bitmapLock)
                     {
-                        (replacedBitmaps ??= []).Add(oldBmp);
-                        existing.Bitmap = null;
+                        if (existing.Bitmap is { } oldBmp)
+                        {
+                            (replacedBitmaps ??= []).Add(oldBmp);
+                            existing.Bitmap = null;
+                        }
                     }
+
+                    return nextEntry;
+                });
+
+            _failedTiles.TryRemove(key, out _);
+            Interlocked.Increment(ref _tileCacheVersion);
+            shouldInvalidate = _enabled;
+
+            if (recordStreamDiagnostic)
+            {
+                _consecutiveFailures = 0;
+                if (_activeDiagShown && string.Equals(_diagStreamKey, key.StreamKey, StringComparison.Ordinal))
+                {
+                    long seq = Interlocked.Increment(ref _diagnosticSequence);
+                    _activeDiagShown = false;
+                    _activeDiagnostic = null;
+                    _lastDiagCategory = StreamingTileFailureCategory.None;
+                    _lastDiagSentUtcTicks = 0;
+                    notification = new StreamingDiagnosticNotification(
+                        key.StreamKey,
+                        StreamingDiagnosticKind.Recovered,
+                        StreamingTileFailureCategory.None,
+                        null,
+                        0,
+                        expectedGeneration,
+                        seq);
                 }
-
-                return nextEntry;
-            });
-
-        _failedTiles.TryRemove(key, out _);
+            }
+        }
 
         if (replacedBitmaps is { Count: > 0 })
         {
@@ -1531,6 +2022,18 @@ public sealed class MainMapBasemapOverlay : IDisposable
         }
 
         EvictIfNeeded();
+
+        if (notification is not null)
+        {
+            EmitStreamingDiagnostic(notification, expectedGeneration);
+        }
+
+        if (shouldInvalidate)
+        {
+            RequestMapInvalidate();
+        }
+
+        return true;
     }
 
     private void EvictIfNeeded()
@@ -1790,6 +2293,7 @@ public sealed class MainMapBasemapOverlay : IDisposable
             return;
         }
 
+        StreamingDiagnosticChanged = null;
         _lifetimeCts.Cancel();
         _warpSlot.Dispose();
         _failedTiles.Clear();
@@ -1804,6 +2308,9 @@ public sealed class MainMapBasemapOverlay : IDisposable
             _snapshotWgsBbox = null;
             _snapshotCrs = null;
             _streamingSource = null;
+            Interlocked.Increment(ref _streamGeneration);
+            _failedTiles.Clear();
+            _ = ResetStreamDiagnosticLocked(emitClearedNotification: false);
         }
 
         reg?.Dispose();

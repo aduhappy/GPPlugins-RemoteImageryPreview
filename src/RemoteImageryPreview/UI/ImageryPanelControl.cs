@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
@@ -35,6 +36,7 @@ public sealed class ImageryPanelControl : IDisposable
     private readonly DebouncedTrigger _previewDebounce;
     private readonly DebouncedTrigger _selectionFollowDebounce;
     private readonly Action<JsonElement> _contextHandler;
+    private readonly Action<StreamingDiagnosticNotification> _streamingDiagnosticHandler;
 
     private readonly ScrollViewer _root;
     private readonly TextBlock _contextSummaryText;
@@ -104,6 +106,8 @@ public sealed class ImageryPanelControl : IDisposable
     private string? _lastViewportSignature;
     private int? _lockedWaybackRelease;
     private StreamingTileSource? _lastStreamingSource;
+    private string? _activeStreamingDiagnosticStreamKey;
+    private string? _activeStreamingDiagnosticText;
     private RenderedImagery? _lastRawRendered;
     private byte[]? _lastDisplayPng;
     private LargeImageryWindow? _largeWindow;
@@ -140,9 +144,18 @@ public sealed class ImageryPanelControl : IDisposable
 
     private bool _suppressBboxTextEvent;
     private long _queryGeneration;
+    private long _streamingDiagnosticEpoch;
+    private long _armedStreamingDiagnosticEpoch = -1;
+    private string? _armedStreamingDiagnosticKey;
+    private long _activeStreamingDiagnosticEpoch = -1;
+    private long _activeStreamingDiagnosticStreamGen = -1;
+    private long _activeStreamingDiagnosticSequence = -1;
     private ActiveOperationState? _currentOperation;
     private ImageryScene? _pendingPreviewScene;
     private readonly bool _inlineUiDispatch;
+    private readonly SynchronizationContext? _inlineUiSyncContext;
+    private readonly int _ownerThreadId;
+    private readonly ConcurrentQueue<Action>? _inlineUiFallbackQueue;
     private int _disposed;
     private Bitmap? _previewBitmap;
 
@@ -166,6 +179,9 @@ public sealed class ImageryPanelControl : IDisposable
         _context = context ?? throw new ArgumentNullException(nameof(context));
         _service = service ?? throw new ArgumentNullException(nameof(service));
         _inlineUiDispatch = inlineUiDispatchForTest;
+        _inlineUiSyncContext = inlineUiDispatchForTest ? SynchronizationContext.Current : null;
+        _ownerThreadId = Environment.CurrentManagedThreadId;
+        _inlineUiFallbackQueue = inlineUiDispatchForTest ? new ConcurrentQueue<Action>() : null;
         _mainMapOverlay = inlineUiDispatchForTest
             ? new MainMapBasemapOverlay(_context, _service, static a => a())
             : new MainMapBasemapOverlay(_context, _service);
@@ -505,9 +521,14 @@ public sealed class ImageryPanelControl : IDisposable
             errMsg =>
             {
                 InvalidateInFlightQueries();
+                InvalidateStreamingDiagnostics(clearShownStatus: false);
                 SetStatus(errMsg, isError: true);
             },
-            () => InvalidateInFlightQueries());
+            () =>
+            {
+                InvalidateInFlightQueries();
+                InvalidateStreamingDiagnostics(clearShownStatus: true);
+            });
         _customEndValidation = new DatePickerValidationTracker(
             _customEndDatePicker,
             "结束日期",
@@ -517,10 +538,24 @@ public sealed class ImageryPanelControl : IDisposable
             errMsg =>
             {
                 InvalidateInFlightQueries();
+                InvalidateStreamingDiagnostics(clearShownStatus: false);
                 SetStatus(errMsg, isError: true);
             },
-            () => InvalidateInFlightQueries());
-        _presetCombo.SelectionChanged += (_, _) => ScheduleDebouncedPreview();
+            () =>
+            {
+                InvalidateInFlightQueries();
+                InvalidateStreamingDiagnostics(clearShownStatus: true);
+            });
+        _presetCombo.SelectionChanged += (_, _) =>
+        {
+            if (!_suppressAutoPreview)
+            {
+                InvalidateInFlightQueries();
+                InvalidateStreamingDiagnostics(clearShownStatus: true);
+            }
+
+            ScheduleDebouncedPreview();
+        };
         _lockReleaseToggle.IsCheckedChanged += (_, _) => OnLockReleaseToggled();
         _searchButton.Click += (_, _) => _ = ExecuteAsync("正在查询影像…", SearchAndRenderAsync);
         _cancelButton.Click += (_, _) => CancelActiveOperation();
@@ -539,6 +574,8 @@ public sealed class ImageryPanelControl : IDisposable
 
         _contextHandler = snapshot => RunOnUi(() => ApplyContextSnapshot(snapshot));
         _context.ContextChanged += _contextHandler;
+        _streamingDiagnosticHandler = HandleStreamingDiagnostic;
+        _mainMapOverlay.StreamingDiagnosticChanged += _streamingDiagnosticHandler;
         ApplyContextSnapshot(_context.Snapshot);
         RefreshCdseCredentialsFromStore(populateClientIdInput: true);
         ResetTemporalControlsForSource(SelectedSource, today);
@@ -571,7 +608,18 @@ public sealed class ImageryPanelControl : IDisposable
     internal string? CustomEndTextForTest => _customEndDatePicker.Text;
     internal DateTime? CustomStartSelectedDateForTest => _customStartDatePicker.SelectedDate;
     internal DateTime? CustomEndSelectedDateForTest => _customEndDatePicker.SelectedDate;
-    internal string StatusTextForTest => _statusText.Text ?? string.Empty;
+    internal string StatusTextForTest
+    {
+        get
+        {
+            if (_inlineUiDispatch)
+            {
+                DrainInlineUiFallbackQueueOnOwnerThread();
+            }
+
+            return _statusText.Text ?? string.Empty;
+        }
+    }
     internal IReadOnlyList<ImageryScene> LoadedScenesForTest => _scenes;
     internal bool IsWaybackLockedCheckedForTest => _lockReleaseToggle.IsChecked == true;
     internal int? LockedWaybackReleaseForTest => _lockedWaybackRelease;
@@ -585,6 +633,18 @@ public sealed class ImageryPanelControl : IDisposable
     internal CalendarDatePicker CustomStartDatePickerForTest => _customStartDatePicker;
     internal CalendarDatePicker CustomEndDatePickerForTest => _customEndDatePicker;
     internal string? MainMapStreamKeyForTest => _mainMapOverlay.CurrentStreamKey;
+    internal MainMapBasemapOverlay MainMapOverlayForTest => _mainMapOverlay;
+    internal void SetStreamingSourceForTest(StreamingTileSource? source)
+    {
+        InvalidateStreamingDiagnostics(clearShownStatus: true);
+        _lastStreamingSource = source;
+        _mainMapOverlay.SetStreamingTileSource(source);
+        if (source is { IsValid: true })
+        {
+            ArmStreamingDiagnosticsOnUi(source);
+        }
+    }
+    internal void ClearCdseCredentialsForTest() => ClearCdseCredentials();
     internal bool IsCopyXyzEnabledForTest => _copyXyzButton.IsEnabled;
     internal bool IsPopoutEnabledForTest => _popoutButton.IsEnabled;
     internal bool HasLastRenderedPreviewForTest => _lastRawRendered is not null;
@@ -602,6 +662,9 @@ public sealed class ImageryPanelControl : IDisposable
 
     internal void SelectSourceForTest(ImagerySource source) =>
         _sourceCombo.SelectedIndex = (int)source;
+
+    internal void SelectPresetForTest(RenderPreset preset) =>
+        _presetCombo.SelectedIndex = (int)preset;
 
     internal void SelectTemporalPresetForTest(TemporalRangePreset preset) =>
         _temporalPresetCombo.SelectedIndex = TemporalSelectionPolicy.IndexOfPreset(preset);
@@ -636,6 +699,7 @@ public sealed class ImageryPanelControl : IDisposable
         _customStartValidation.BeginProgrammaticDate(startSelected.HasValue ? DateOnly.FromDateTime(startSelected.Value) : null);
         _customEndValidation.BeginProgrammaticDate(endSelected.HasValue ? DateOnly.FromDateTime(endSelected.Value) : null);
         InvalidateInFlightQueries();
+        InvalidateStreamingDiagnostics(clearShownStatus: true);
         _suppressTemporalEvents = true;
         try
         {
@@ -994,12 +1058,14 @@ public sealed class ImageryPanelControl : IDisposable
     private void OnProjectToMainMapToggled()
     {
         bool enabled = _projectToMainMapToggle.IsChecked == true;
+        InvalidateStreamingDiagnostics(clearShownStatus: true);
         _mainMapOverlay.SetEnabled(enabled);
         if (enabled)
         {
             if (_lastStreamingSource is { IsValid: true })
             {
                 _mainMapOverlay.SetStreamingTileSource(_lastStreamingSource);
+                ArmStreamingDiagnosticsOnUi(_lastStreamingSource);
             }
             else
             {
@@ -1208,12 +1274,15 @@ public sealed class ImageryPanelControl : IDisposable
     private void QuickSwitchSource(ImagerySource targetSource, RenderPreset targetPreset)
     {
         InvalidateInFlightQueries();
+        InvalidateStreamingDiagnostics(clearShownStatus: true);
         _suppressAutoPreview = true;
         try
         {
             _sourceCombo.SelectedIndex = (int)targetSource;
             _presetCombo.SelectedIndex = (int)targetPreset;
             _loadedWaybackRange = null;
+            _lastStreamingSource = null;
+            _mainMapOverlay.Clear();
             DateOnly today = DateOnly.FromDateTime(DateTime.UtcNow);
             ResetTemporalControlsForSource(targetSource, today);
             UpdateSourceDependentUi();
@@ -1234,6 +1303,7 @@ public sealed class ImageryPanelControl : IDisposable
         }
 
         InvalidateInFlightQueries();
+        InvalidateStreamingDiagnostics(clearShownStatus: true);
         ImagerySource src = SelectedSource;
         DateOnly today = DateOnly.FromDateTime(DateTime.UtcNow);
         ResetTemporalControlsForSource(src, today);
@@ -1245,6 +1315,7 @@ public sealed class ImageryPanelControl : IDisposable
             _scenes = [];
             _loadedWaybackRange = null;
             _lastStreamingSource = null;
+            _mainMapOverlay.Clear();
             _sceneCombo.ItemsSource = Array.Empty<string>();
             ClearStalePreviewIfSceneMismatchOnUi(null, "已切换数据源，请点击「查询并加载」。");
             SetStatus($"已切换数据源为 {ImageryLabels.GetSourceName(src)}，请点击「查询并加载」。", isError: false);
@@ -1263,6 +1334,7 @@ public sealed class ImageryPanelControl : IDisposable
         }
 
         InvalidateInFlightQueries();
+        InvalidateStreamingDiagnostics(clearShownStatus: true);
         ImagerySource src = SelectedSource;
         TemporalRangePreset preset = SelectedTemporalPreset;
         UpdateSourceDependentUi();
@@ -1290,6 +1362,7 @@ public sealed class ImageryPanelControl : IDisposable
         }
 
         InvalidateInFlightQueries();
+        InvalidateStreamingDiagnostics(clearShownStatus: true);
         TemporalRangePreset preset = SelectedTemporalPreset;
         if (TemporalSelectionPolicy.RequiresYearPicker(preset))
         {
@@ -1307,6 +1380,7 @@ public sealed class ImageryPanelControl : IDisposable
         }
 
         InvalidateInFlightQueries();
+        InvalidateStreamingDiagnostics(clearShownStatus: true);
         int targetYear = SelectedEoxYear;
         (DateOnly start, DateOnly end) = TemporalSelectionPolicy.ResolveEoxTargetYearRange(targetYear);
         IReadOnlyList<ImageryScene> eoxScenes = CopernicusEoxClient.FilterCatalogByDateRange(start, end);
@@ -1335,6 +1409,7 @@ public sealed class ImageryPanelControl : IDisposable
             _lastStreamingSource = streamSource;
             _mainMapOverlay.SetActiveScene(picked);
             _mainMapOverlay.SetStreamingTileSource(streamSource);
+            ArmStreamingDiagnosticsOnUi(streamSource);
         }
         finally
         {
@@ -1627,6 +1702,7 @@ public sealed class ImageryPanelControl : IDisposable
         }
 
         InvalidateInFlightQueries();
+        InvalidateStreamingDiagnostics(clearShownStatus: true);
 
         int idx = _sceneCombo.SelectedIndex;
         if (idx >= 0 && idx < _scenes.Count)
@@ -1747,6 +1823,7 @@ public sealed class ImageryPanelControl : IDisposable
             _cdseClientSecretInput.Text = string.Empty;
             if (ok)
             {
+                _mainMapOverlay.ClearFailedTiles();
                 _cdseStatusText.Text = $"凭据状态：已保存并验证通过（Client ID: {CdseCredentials.MaskClientId(clientIdRaw)}）";
                 SetStatus(msg, isError: false);
             }
@@ -1760,10 +1837,13 @@ public sealed class ImageryPanelControl : IDisposable
 
     private void ClearCdseCredentials()
     {
+        InvalidateInFlightQueries();
+        InvalidateStreamingDiagnostics(clearShownStatus: true);
         CdseCredentialStore.ClearPrivateFile(_cdseCredFilePath);
         _cdseClientIdInput.Text = string.Empty;
         _cdseClientSecretInput.Text = string.Empty;
         RefreshCdseCredentialsFromStore(populateClientIdInput: false);
+        _mainMapOverlay.ClearFailedTiles();
         if (SelectedSource == ImagerySource.CopernicusCdse && !_service.GetCdseCredentials().IsConfigured)
         {
             _lastStreamingSource = null;
@@ -1967,6 +2047,7 @@ public sealed class ImageryPanelControl : IDisposable
         CancellationToken ct,
         ActiveOperationState? ownerOp = null)
     {
+        InvalidateStreamingDiagnostics(clearShownStatus: false);
         bool ownsStandaloneOp = ownerOp is null && Volatile.Read(ref _currentOperation) is null;
         ActiveOperationState? activeOp = ownerOp ?? (ownsStandaloneOp ? new ActiveOperationState(ActiveOperationPhase.Searching) : Volatile.Read(ref _currentOperation));
         if (ownsStandaloneOp && activeOp is not null)
@@ -2341,6 +2422,7 @@ public sealed class ImageryPanelControl : IDisposable
 
     private void ClearCurrentImageryPresentationOnUi(string captionText)
     {
+        InvalidateStreamingDiagnostics(clearShownStatus: true);
         Volatile.Write(ref _pendingPreviewScene, null);
         _previewDebounce.Cancel();
         _lastStreamingSource = null;
@@ -2387,15 +2469,15 @@ public sealed class ImageryPanelControl : IDisposable
                 return;
             }
 
-            var (scene, preset, maxPx, stillCurrent) = await InvokeOnUiAsync(() =>
+            var (scene, preset, maxPx, diagEpoch, stillCurrent) = await InvokeOnUiAsync(() =>
             {
                 if (ct.IsCancellationRequested || !IsQueryGenerationCurrent(queryGen))
                 {
-                    return (null, RenderPreset.TrueColor, 0, false);
+                    return (null, RenderPreset.TrueColor, 0, -1L, false);
                 }
 
                 ImageryScene? picked = GetSelectedSceneOnUi();
-                return (picked, SelectedPreset, overrideMaxPx ?? _settings.PreviewMaxPx, true);
+                return (picked, SelectedPreset, overrideMaxPx ?? _settings.PreviewMaxPx, Volatile.Read(ref _streamingDiagnosticEpoch), true);
             });
 
             if (!stillCurrent)
@@ -2420,26 +2502,33 @@ public sealed class ImageryPanelControl : IDisposable
             // Resolve live streaming tile source first so main-map basemap starts streaming immediately
             // for Wayback, EOX, Planetary Computer multi-scene mosaic, and CDSE.
             StreamingTileSource? streamSource = await _service.ResolveStreamingTileSourceAsync(scene, bbox.Value, preset, ct);
-            bool appliedStream = await InvokeOnUiAsync(() =>
+            (bool appliedStream, long appliedStreamGen) = await InvokeOnUiAsync(() =>
             {
                 if (ct.IsCancellationRequested ||
                     !IsQueryGenerationCurrent(queryGen) ||
-                    !IsSameImageryScene(GetSelectedSceneOnUi(), scene))
+                    Volatile.Read(ref _streamingDiagnosticEpoch) != diagEpoch ||
+                    SelectedPreset != preset ||
+                    !IsSameImageryScene(GetSelectedSceneOnUi(), scene) ||
+                    (scene.Source == ImagerySource.CopernicusCdse && !_service.GetCdseCredentials().IsConfigured))
                 {
-                    return false;
+                    return (false, -1L);
                 }
 
                 _lastStreamingSource = streamSource;
                 if (streamSource is { IsValid: true })
                 {
+                    bool sameStreamKey = string.Equals(_mainMapOverlay.CurrentStreamKey, streamSource.StreamKey, StringComparison.Ordinal);
                     _mainMapOverlay.SetStreamingTileSource(streamSource);
-                }
-                else
-                {
-                    _mainMapOverlay.SetActiveScene(scene);
+                    if (sameStreamKey)
+                    {
+                        _mainMapOverlay.ClearFailedTiles();
+                    }
+
+                    return (true, _mainMapOverlay.CurrentStreamGeneration);
                 }
 
-                return true;
+                _mainMapOverlay.SetActiveScene(scene);
+                return (true, _mainMapOverlay.CurrentStreamGeneration);
             });
             if (!appliedStream)
             {
@@ -2452,7 +2541,15 @@ public sealed class ImageryPanelControl : IDisposable
             {
                 if (ct.IsCancellationRequested ||
                     !IsQueryGenerationCurrent(queryGen) ||
-                    !IsSameImageryScene(GetSelectedSceneOnUi(), rendered.Scene))
+                    Volatile.Read(ref _streamingDiagnosticEpoch) != diagEpoch ||
+                    SelectedPreset != preset ||
+                    !IsSameImageryScene(GetSelectedSceneOnUi(), rendered.Scene) ||
+                    (rendered.Scene.Source == ImagerySource.CopernicusCdse && !_service.GetCdseCredentials().IsConfigured) ||
+                    (streamSource is { IsValid: true } &&
+                     (_lastStreamingSource is null ||
+                      !string.Equals(_lastStreamingSource.StreamKey, streamSource.StreamKey, StringComparison.Ordinal) ||
+                      !string.Equals(_mainMapOverlay.CurrentStreamKey, streamSource.StreamKey, StringComparison.Ordinal) ||
+                      _mainMapOverlay.CurrentStreamGeneration != appliedStreamGen)))
                 {
                     return;
                 }
@@ -2465,6 +2562,14 @@ public sealed class ImageryPanelControl : IDisposable
                 }
 
                 ApplyOverlayAndDisplayOnUi(rendered, extraNote);
+                if (streamSource is { IsValid: true })
+                {
+                    ArmStreamingDiagnosticsOnUi(
+                        streamSource,
+                        surfaceActiveDiagnostic: true,
+                        requiredStreamGeneration: appliedStreamGen,
+                        expectedEpoch: diagEpoch);
+                }
             });
         }
         finally
@@ -2724,6 +2829,7 @@ public sealed class ImageryPanelControl : IDisposable
         long opGen = CurrentQueryGeneration;
         var opState = new ActiveOperationState(initialPhase, initialRenderScene);
         Volatile.Write(ref _currentOperation, opState);
+        InvalidateStreamingDiagnostics(clearShownStatus: false);
         SetBusy(true, busyMessage);
         try
         {
@@ -2844,8 +2950,20 @@ public sealed class ImageryPanelControl : IDisposable
         }
     }
 
-    private void SetStatus(string message, bool isError)
+    private void SetStatus(string message, bool isError) =>
+        SetStatusCore(message, isError, isStreamingDiagnostic: false);
+
+    private void SetStatusCore(string message, bool isError, bool isStreamingDiagnostic)
     {
+        if (!isStreamingDiagnostic)
+        {
+            _activeStreamingDiagnosticStreamKey = null;
+            _activeStreamingDiagnosticText = null;
+            _activeStreamingDiagnosticEpoch = -1;
+            _activeStreamingDiagnosticStreamGen = -1;
+            _activeStreamingDiagnosticSequence = -1;
+        }
+
         _statusText.Text = message;
         if (isError)
         {
@@ -2856,6 +2974,181 @@ public sealed class ImageryPanelControl : IDisposable
         {
             _statusText.ClearValue(TextBlock.ForegroundProperty);
             _statusText.Opacity = 0.85;
+        }
+    }
+
+    private long InvalidateStreamingDiagnostics(bool clearShownStatus)
+    {
+        long nextEpoch = Interlocked.Increment(ref _streamingDiagnosticEpoch);
+        Volatile.Write(ref _armedStreamingDiagnosticEpoch, -1);
+        Volatile.Write(ref _armedStreamingDiagnosticKey, null);
+        if (clearShownStatus)
+        {
+            ClearActiveStreamingDiagnosticStatusIfShown();
+        }
+        else
+        {
+            _activeStreamingDiagnosticStreamKey = null;
+            _activeStreamingDiagnosticText = null;
+            _activeStreamingDiagnosticEpoch = -1;
+            _activeStreamingDiagnosticStreamGen = -1;
+            _activeStreamingDiagnosticSequence = -1;
+        }
+
+        return nextEpoch;
+    }
+
+    private void ArmStreamingDiagnosticsOnUi(
+        StreamingTileSource streamSource,
+        bool surfaceActiveDiagnostic = false,
+        long? requiredStreamGeneration = null,
+        long? expectedEpoch = null)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || !streamSource.IsValid)
+        {
+            return;
+        }
+
+        long epoch = Volatile.Read(ref _streamingDiagnosticEpoch);
+        if (expectedEpoch.HasValue && epoch != expectedEpoch.Value)
+        {
+            return;
+        }
+
+        Volatile.Write(ref _armedStreamingDiagnosticKey, streamSource.StreamKey);
+        Volatile.Write(ref _armedStreamingDiagnosticEpoch, epoch);
+
+        if (!surfaceActiveDiagnostic)
+        {
+            return;
+        }
+
+        StreamingDiagnosticNotification? activeDiag = _mainMapOverlay.TryGetActiveStreamingDiagnostic();
+        if (activeDiag is not null &&
+            activeDiag.Kind == StreamingDiagnosticKind.Failure &&
+            string.Equals(activeDiag.StreamKey, streamSource.StreamKey, StringComparison.Ordinal) &&
+            (!requiredStreamGeneration.HasValue || activeDiag.StreamGeneration == requiredStreamGeneration.Value))
+        {
+            ApplyStreamingDiagnosticOnUi(activeDiag, epoch);
+        }
+    }
+
+    private void ClearActiveStreamingDiagnosticStatusIfShown()
+    {
+        if (_activeStreamingDiagnosticText is not null &&
+            string.Equals(_statusText.Text, _activeStreamingDiagnosticText, StringComparison.Ordinal))
+        {
+            SetStatusCore(string.Empty, isError: false, isStreamingDiagnostic: false);
+            return;
+        }
+
+        _activeStreamingDiagnosticStreamKey = null;
+        _activeStreamingDiagnosticText = null;
+        _activeStreamingDiagnosticEpoch = -1;
+        _activeStreamingDiagnosticStreamGen = -1;
+        _activeStreamingDiagnosticSequence = -1;
+    }
+
+    private void HandleStreamingDiagnostic(StreamingDiagnosticNotification notification)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        long eventEpoch = Volatile.Read(ref _streamingDiagnosticEpoch);
+
+        RunOnUi(() => ApplyStreamingDiagnosticOnUi(notification, eventEpoch));
+    }
+
+    private void ApplyStreamingDiagnosticOnUi(StreamingDiagnosticNotification notification, long eventEpoch)
+    {
+        if (Volatile.Read(ref _disposed) != 0 ||
+            Volatile.Read(ref _streamingDiagnosticEpoch) != eventEpoch)
+        {
+            return;
+        }
+
+        if (!_mainMapOverlay.IsDiagnosticStillCurrent(notification))
+        {
+            return;
+        }
+
+        if (notification.Kind == StreamingDiagnosticKind.Failure)
+        {
+            if (Volatile.Read(ref _armedStreamingDiagnosticEpoch) != eventEpoch ||
+                !string.Equals(Volatile.Read(ref _armedStreamingDiagnosticKey), notification.StreamKey, StringComparison.Ordinal) ||
+                _projectToMainMapToggle.IsChecked != true ||
+                !_mainMapOverlay.IsEnabled ||
+                _lastStreamingSource is null ||
+                !string.Equals(_lastStreamingSource.StreamKey, notification.StreamKey, StringComparison.Ordinal) ||
+                !string.Equals(_mainMapOverlay.CurrentStreamKey, notification.StreamKey, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            if (_activeStreamingDiagnosticText is not null &&
+                _activeStreamingDiagnosticEpoch == eventEpoch &&
+                _activeStreamingDiagnosticStreamGen == notification.StreamGeneration &&
+                notification.Sequence < _activeStreamingDiagnosticSequence)
+            {
+                return;
+            }
+
+            string detail = string.IsNullOrWhiteSpace(notification.Message)
+                ? "请检查网络或 CDSE 凭据"
+                : notification.Message.Trim();
+            string warning = detail.StartsWith('⚠')
+                ? detail
+                : $"⚠ CDSE 瓦片加载受阻：{detail}";
+
+            _activeStreamingDiagnosticStreamKey = notification.StreamKey;
+            _activeStreamingDiagnosticText = warning;
+            _activeStreamingDiagnosticEpoch = eventEpoch;
+            _activeStreamingDiagnosticStreamGen = notification.StreamGeneration;
+            _activeStreamingDiagnosticSequence = notification.Sequence;
+            SetStatusCore(warning, isError: true, isStreamingDiagnostic: true);
+            return;
+        }
+
+        if (notification.Kind is StreamingDiagnosticKind.Recovered or StreamingDiagnosticKind.Cleared)
+        {
+            bool matchesKey = string.Equals(_activeStreamingDiagnosticStreamKey, notification.StreamKey, StringComparison.Ordinal);
+            bool matchesEpoch = _activeStreamingDiagnosticEpoch == eventEpoch;
+            bool matchesOrder = notification.Sequence == 0 || notification.Sequence > _activeStreamingDiagnosticSequence;
+            bool matchesGeneration = notification.Kind == StreamingDiagnosticKind.Cleared
+                ? (_activeStreamingDiagnosticStreamGen < 0 || notification.StreamGeneration >= _activeStreamingDiagnosticStreamGen)
+                : (_activeStreamingDiagnosticStreamGen < 0 || notification.StreamGeneration == _activeStreamingDiagnosticStreamGen);
+            bool isStillDisplayingThisDiagnostic =
+                _activeStreamingDiagnosticText is not null &&
+                matchesKey &&
+                matchesEpoch &&
+                matchesOrder &&
+                matchesGeneration &&
+                string.Equals(_statusText.Text, _activeStreamingDiagnosticText, StringComparison.Ordinal);
+
+            if (matchesKey && matchesEpoch && matchesOrder && matchesGeneration)
+            {
+                _activeStreamingDiagnosticStreamKey = null;
+                _activeStreamingDiagnosticText = null;
+                _activeStreamingDiagnosticEpoch = -1;
+                _activeStreamingDiagnosticStreamGen = -1;
+                _activeStreamingDiagnosticSequence = -1;
+            }
+
+            if (!isStillDisplayingThisDiagnostic)
+            {
+                return;
+            }
+
+            if (notification.Kind == StreamingDiagnosticKind.Recovered)
+            {
+                SetStatusCore("CDSE 主图瓦片加载已恢复。", isError: false, isStreamingDiagnostic: false);
+            }
+            else
+            {
+                SetStatusCore(string.Empty, isError: false, isStreamingDiagnostic: false);
+            }
         }
     }
 
@@ -2873,6 +3166,22 @@ public sealed class ImageryPanelControl : IDisposable
     private Task<T> InvokeOnUiAsync<T>(Func<T> func) =>
         _inlineUiDispatch ? Task.FromResult(func()) : Dispatcher.UIThread.InvokeAsync(func).GetTask();
 
+    private void DrainInlineUiFallbackQueueOnOwnerThread()
+    {
+        if (_inlineUiFallbackQueue is null || Environment.CurrentManagedThreadId != _ownerThreadId)
+        {
+            return;
+        }
+
+        while (_inlineUiFallbackQueue.TryDequeue(out Action? queued))
+        {
+            if (Volatile.Read(ref _disposed) == 0)
+            {
+                queued();
+            }
+        }
+    }
+
     private void RunOnUi(Action action)
     {
         if (Volatile.Read(ref _disposed) != 0)
@@ -2880,19 +3189,44 @@ public sealed class ImageryPanelControl : IDisposable
             return;
         }
 
-        if (_inlineUiDispatch || Dispatcher.UIThread.CheckAccess())
+        if (!_inlineUiDispatch)
         {
+            if (Dispatcher.UIThread.CheckAccess())
+            {
+                action();
+            }
+            else
+            {
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (Volatile.Read(ref _disposed) == 0)
+                    {
+                        action();
+                    }
+                });
+            }
+
+            return;
+        }
+
+        if (Environment.CurrentManagedThreadId == _ownerThreadId)
+        {
+            DrainInlineUiFallbackQueueOnOwnerThread();
             action();
         }
-        else
+        else if (_inlineUiSyncContext is not null)
         {
-            Dispatcher.UIThread.Post(() =>
+            _inlineUiSyncContext.Post(_ =>
             {
                 if (Volatile.Read(ref _disposed) == 0)
                 {
                     action();
                 }
-            });
+            }, null);
+        }
+        else
+        {
+            _inlineUiFallbackQueue!.Enqueue(action);
         }
     }
 
@@ -3000,7 +3334,12 @@ public sealed class ImageryPanelControl : IDisposable
             return;
         }
 
+        Interlocked.Increment(ref _streamingDiagnosticEpoch);
+        Volatile.Write(ref _armedStreamingDiagnosticEpoch, -1);
+        Volatile.Write(ref _armedStreamingDiagnosticKey, null);
         _context.ContextChanged -= _contextHandler;
+        _mainMapOverlay.StreamingDiagnosticChanged -= _streamingDiagnosticHandler;
+        _inlineUiFallbackQueue?.Clear();
         _mainMapOverlay.Dispose();
         _previewDebounce.Dispose();
         _selectionFollowDebounce.Dispose();
@@ -3029,11 +3368,12 @@ public sealed class ImageryPanelControl : IDisposable
             ReplaceBitmap(ref _previewBitmap, _previewImage, null);
         }
 
-        if (Dispatcher.UIThread.CheckAccess())
+        if ((_inlineUiDispatch && Environment.CurrentManagedThreadId == _ownerThreadId) ||
+            (!_inlineUiDispatch && Dispatcher.UIThread.CheckAccess()))
         {
             CleanupUi();
         }
-        else
+        else if (!_inlineUiDispatch)
         {
             Dispatcher.UIThread.Post(CleanupUi);
         }

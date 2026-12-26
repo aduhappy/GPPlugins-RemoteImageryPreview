@@ -15,8 +15,11 @@
   | **Landsat C2 L2 (30m)** | 30 m · 40 余年存档 | 免登录 | 默认多景无缝流式镶嵌 + 6 套波段预设 + 单景下拉切换 |
   | **哥白尼 CDSE (官方 S2 · 密钥)** | 10 m · 官方 Process API | 可选 OAuth2 | 留空不影响免登录使用；填入免费 OAuth 凭据即直连 `leastCC` 6 套内置 Evalscript |
 - **主图底图实时替换 & 投影画布零裂缝重采样**：
-  - 适配 GeoPreviewer 5.0.0（API 1.1）`IMapExtensions.RegisterBasemap`，默认开启主图实时底图替换（未加载影像前零绘制不涂白，取消勾选即注销恢复宿主底图）。
+  - 适配 GeoPreviewer 5.0.0+（API 1.1）`IMapExtensions.RegisterBasemap`，默认开启主图实时底图替换（未加载影像前零绘制不涂白，取消勾选即注销恢复宿主底图）。
   - 内置纯 C# 椭球正反算与后台线程重采样合成器（`ProjectedBasemapResampler`），在 `Albers`、`Lambert Conformal Conic`、`UTM`、`高斯克吕格` 等投影主画布上实现无楔形裂缝贴合，并具备 7 秒有界短冷却负缓存，弱网/限流瞬态失败后自动重试自愈。
+  - **CDSE 流式瓦片诊断与状态栏联动（v0.0.10）**：针对哥白尼 CDSE 主图流式瓦片提供严格脱敏的结构化失败分类（鉴权失败、429 限流、5xx 服务异常、超时/网络异常、无效瓦片响应），连续受阻达阈值时在面板状态栏按节流窗口提示原因，并在恢复或切换数据源时自动清理。
+- **稀疏 FileGDB 与 GeoPreviewer 5.0.3 Z/M 几何兼容（v0.0.10）**：
+  - 支持稀疏表号 FileGDB（`tableId` `0..256` 无早退探测与显式 `layer` 重试）及 GeoPreviewer `5.0.3` 三维/四维 Z/M 坐标与 6 元素空间范围解析。
 - **按源自适应时相选择器（v0.0.9）**：
   - 提供统一「时间范围」预设下拉（近 30 天 / 近 3 个月 / 近 6 个月 / 近 1 年 / 全部存档 / 按年份生长季 5–10 月 / 按年份全年 / 自定义日期…），并按数据源自动限定可选年份范围；
   - 选择 **哥白尼 S2 年度无云 (EOX)** 时直接切换为目标年份下拉（`2025`→`2017`）秒切年度；仅在选择「自定义日期…」时展开双 `CalendarDatePicker` 日历控件，内置 `开始日期 <= 结束日期` 校验。
@@ -38,13 +41,13 @@
 在 GeoPreviewer 5 打开 **扩展超市（GeoMarket）**，搜索「免登录卫星影像预览」或 `remote.imagery.preview`，点击安装并按提示完成授权启用，重启应用即可在左侧停靠栏打开 **「卫星影像」** 面板。
 
 ### 方式二：从 GitHub Release 手动安装
-从 [Releases](https://github.com/aduhappy/GPPlugins-RemoteImageryPreview/releases/latest) 下载 `remote.imagery.preview-0.0.9.gpplugin` 与 `SHA256SUMS`，核对文件 SHA-256 后：
+从 [Releases](https://github.com/aduhappy/GPPlugins-RemoteImageryPreview/releases/latest) 下载 `remote.imagery.preview-0.0.10.gpplugin` 与 `SHA256SUMS`，核对文件 SHA-256 后：
 - **桌面安装**：双击 `.gpplugin` 或拖入 GeoPreviewer 5 主窗口，确认权限后勾选启用并重启；
 - **命令行安装**（先关闭 GeoPreviewer 5，在管理员 PowerShell 中运行）：
 
 ```powershell
 $gpCli = 'C:\Program Files\GeoPreviewer\app\GeoPreviewer.Mcp.exe'
-$pkg   = '.\remote.imagery.preview-0.0.9.gpplugin'
+$pkg   = '.\remote.imagery.preview-0.0.10.gpplugin'
 
 Get-FileHash $pkg -Algorithm SHA256
 $info = & $gpCli --plugin validate $pkg | ConvertFrom-Json

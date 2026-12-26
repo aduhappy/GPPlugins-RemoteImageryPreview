@@ -25,6 +25,12 @@ internal static class Program
 {
     private static readonly GeoBoundingBox PublicTestBbox = new(116.32, 39.88, 116.42, 39.96);
     private static readonly double[] AlbersTestExtent = [47805.2527, 3781855.8267, 156678.7691, 4200056.2005];
+    private static readonly double[] Gap8K0Extent = [110.00, 30.00, 110.10, 30.10];
+    private static readonly double[] Gap8K1Extent = [111.00, 31.00, 111.10, 31.10];
+    private static readonly double[] Gap8K2Extent = [112.00, 32.00, 112.10, 32.10];
+    private static readonly double[] Gap8K11Extent = [116.40, 39.90, 116.45, 39.95];
+    private static readonly double[] Gap8PointCoord = [116.415, 39.915];
+    private static readonly double[] Wgs3dExtent6 = [116.30, 39.88, 1200.0, 116.40, 39.96, 2400.0];
     private static readonly JsonSerializerOptions IndentedJson = new() { WriteIndented = true };
 
     private static async Task<int> Main(string[] args)
@@ -82,6 +88,13 @@ internal static class Program
         await RunTestAsync(results, "Unit.EmptySearchClearsMainMapOverlayPreviewAndCopyButtons", TestEmptySearchClearsMainMapOverlayPreviewAndCopyButtons);
         await RunTestAsync(results, "Unit.WaybackPreviewDownloadLockToggleKeepsScenePreviewAndXyzConsistent", TestWaybackPreviewDownloadLockToggleKeepsScenePreviewAndXyzConsistent);
         await RunTestAsync(results, "Unit.OverlappingDelayedSearchCancelDoesNotAbortNewSceneRenderOnLock", TestOverlappingDelayedSearchCancelDoesNotAbortNewSceneRenderOnLock);
+        await RunTestAsync(results, "Unit.SparseGap8FileGdbProbingFallbackAndExplicitRetry", TestSparseGap8FileGdbProbingFallbackAndExplicitRetryAsync);
+        await RunTestAsync(results, "Unit.LargeTableIdBoundary256AndAllErrorNoCacheGuard", TestLargeTableIdBoundary256AndAllErrorNoCacheGuardAsync);
+        await RunTestAsync(results, "Unit.InvalidLayerSchemaResponsesDoNotCacheFakeZeroAndPreserveRowCountFallback", TestInvalidLayerSchemaResponsesNoFakeZeroCacheAsync);
+        await RunTestAsync(results, "Unit.GeoPreviewer503ZmCoordinatesDirectGeometryAndPipelines", TestGeoPreviewer503ZmCoordinatesDirectGeometryAndPipelinesAsync);
+        await RunTestAsync(results, "Unit.CdseTileDetailedDiagnosticsClassificationAndRedaction", TestCdseTileDetailedDiagnosticsClassificationAndRedactionAsync);
+        await RunTestAsync(results, "Unit.OverlayStreamingDiagnosticThresholdThrottleRecoveryAndIsolation", TestOverlayStreamingDiagnosticThresholdThrottleRecoveryAndIsolationAsync);
+        await RunTestAsync(results, "Unit.PanelStatusBarStreamingDiagnosticLinkageAndNonClobber", () => TestPanelStatusBarStreamingDiagnosticLinkageAndNonClobber(outDir));
 
         if (runLive)
         {
@@ -2713,8 +2726,8 @@ internal static class Program
         {
             using var doc = JsonDocument.Parse(File.ReadAllText(manifestPath, Encoding.UTF8));
             JsonElement root = doc.RootElement;
-            Assert(root.TryGetProperty("version", out JsonElement verEl) && verEl.GetString() == "0.0.9",
-                $"Expected built plugin.json version 0.0.9, got {verEl}.");
+            Assert(root.TryGetProperty("version", out JsonElement verEl) && verEl.GetString() == "0.0.10",
+                $"Expected built plugin.json version 0.0.10, got {verEl}.");
             Assert(root.TryGetProperty("author", out JsonElement authorEl) && authorEl.GetString() == "aduhappy",
                 $"Expected built plugin.json author 'aduhappy', got {authorEl}.");
 
@@ -3848,6 +3861,2756 @@ internal static class Program
             {
                 SynchronizationContext.SetSynchronizationContext(prevSyncCtx);
             }
+        }
+    }
+
+    private static async Task TestSparseGap8FileGdbProbingFallbackAndExplicitRetryAsync()
+    {
+        const string gap8Path = @"C:\data\gap8.gdb";
+        const string singleSparsePath = @"C:\data\single_sparse.gdb";
+
+        // 0. Direct MatchesSchemaLayerName contract (table_name -> display_name -> name -> layer_name, Trim + IgnoreCase)
+        JsonElement schemaTableDisplayOnly = JsonSerializer.SerializeToElement(new
+        {
+            table_name = "  K11 ",
+            display_name = "  显示_K11 ",
+            row_count = 9,
+        });
+        Assert(RoiResolver.MatchesSchemaLayerName(schemaTableDisplayOnly, "k11"), "MatchesSchemaLayerName must match table_name case-insensitively with Trim.");
+        Assert(RoiResolver.MatchesSchemaLayerName(schemaTableDisplayOnly, " 显示_k11 "), "MatchesSchemaLayerName must match display_name case-insensitively with Trim.");
+        Assert(!RoiResolver.MatchesSchemaLayerName(schemaTableDisplayOnly, "K0"), "MatchesSchemaLayerName must reject non-matching layer name.");
+
+        JsonElement schemaLegacyKeys = JsonSerializer.SerializeToElement(new { name = "LegacyName", layer_name = "LayerAlias" });
+        Assert(RoiResolver.MatchesSchemaLayerName(schemaLegacyKeys, "legacyname"), "MatchesSchemaLayerName must support legacy name key.");
+        Assert(RoiResolver.MatchesSchemaLayerName(schemaLegacyKeys, "LAYERALIAS"), "MatchesSchemaLayerName must support layer_name key.");
+
+        JsonElement gap8Schema9 = JsonSerializer.SerializeToElement(new
+        {
+            table_name = "K0",
+            display_name = "显示_K0",
+            row_count = 3,
+            crs = "EPSG:4326",
+            extent = Gap8K0Extent,
+        });
+        JsonElement gap8Schema10 = JsonSerializer.SerializeToElement(new
+        {
+            table_name = "K1",
+            display_name = "显示_K1",
+            row_count = 3,
+            crs = "EPSG:4326",
+            extent = Gap8K1Extent,
+        });
+        JsonElement gap8Schema11 = JsonSerializer.SerializeToElement(new
+        {
+            table_name = "K2",
+            display_name = "显示_K2",
+            row_count = 3,
+            crs = "EPSG:4326",
+            extent = Gap8K2Extent,
+        });
+        JsonElement gap8Schema20 = JsonSerializer.SerializeToElement(new
+        {
+            table_name = "K11",
+            display_name = "显示_K11",
+            row_count = 9,
+            crs = "EPSG:4326",
+            extent = Gap8K11Extent,
+        });
+
+        JsonElement Gap8SchemaHandler(string cmd, JsonElement args)
+        {
+            Assert(cmd == "layer.schema", $"Unexpected cmd in Gap8SchemaHandler: {cmd}");
+            int tid = args.GetProperty("layer").GetProperty("tableId").GetInt32();
+            return tid switch
+            {
+                // 0..8 throw, 9/10/11 valid, 12..19 (8-table gap) throw, 20 valid.
+                // Real GeoPreviewer 5 FileGDB schema returns ONLY table_name & display_name (NO "name" key).
+                9 => gap8Schema9,
+                10 => gap8Schema10,
+                11 => gap8Schema11,
+                20 => gap8Schema20,
+                _ => throw new InvalidOperationException($"Table or layer with table_id={tid} was not found in '{gap8Path}'."),
+            };
+        }
+
+        // 1a. Resolve K11 across 8-table gap (12..19) by table_name (Trim + IgnoreCase) -> must hit 20 (NOT 9 or 0)
+        RoiResolver.ClearTableIdCache();
+        var ctxByTableName = new MockPluginContext
+        {
+            Snapshot = JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+            {
+                ["layer.path"] = gap8Path,
+                ["layer.name"] = "  k11  ",
+                ["layer.count"] = 9,
+            }),
+            OnInvoke = Gap8SchemaHandler,
+        };
+        Dictionary<string, object?>? refByTable = await RoiResolver.ResolveExplicitLayerRefAsync(ctxByTableName, CancellationToken.None);
+        Assert(refByTable is not null && (int)refByTable["tableId"]! == 20,
+            $"gap8 table_name resolve failed: expected 20, got {refByTable?["tableId"]}");
+
+        // 1b. Resolve K11 across 8-table gap by display_name (Trim + IgnoreCase) -> must hit 20
+        RoiResolver.ClearTableIdCache();
+        var ctxByDisplayName = new MockPluginContext
+        {
+            Snapshot = JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+            {
+                ["layer.path"] = gap8Path,
+                ["layer.name"] = "  显示_k11  ",
+                ["layer.count"] = 3, // intentionally mismatched count to prove exactNameMatch beats countOnlyMatch
+            }),
+            OnInvoke = Gap8SchemaHandler,
+        };
+        Dictionary<string, object?>? refByDisplay = await RoiResolver.ResolveExplicitLayerRefAsync(ctxByDisplayName, CancellationToken.None);
+        Assert(refByDisplay is not null && (int)refByDisplay["tableId"]! == 20,
+            $"gap8 display_name resolve failed: expected 20, got {refByDisplay?["tableId"]}");
+
+        // 2. Fallback without layer.name matching by row_count == expectedCount (countOnlyMatch) -> hits 20
+        RoiResolver.ClearTableIdCache();
+        var ctxCountOnly = new MockPluginContext
+        {
+            Snapshot = JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+            {
+                ["layer.path"] = gap8Path,
+                ["layer.count"] = 9,
+            }),
+            OnInvoke = Gap8SchemaHandler,
+        };
+        Dictionary<string, object?>? refCountOnly = await RoiResolver.ResolveExplicitLayerRefAsync(ctxCountOnly, CancellationToken.None);
+        Assert(refCountOnly is not null && (int)refCountOnly["tableId"]! == 20,
+            $"gap8 countOnlyMatch fallback failed: expected 20, got {refCountOnly?["tableId"]}");
+
+        // 3. Unique valid table fallback (validTableCount == 1, only tid=9 valid) with minimal snapshot (only layer.path)
+        //    Must probe full 0..256 (257 calls) and return 9.
+        RoiResolver.ClearTableIdCache();
+        int uniqueProbes = 0;
+        var ctxUniqueMinimal = new MockPluginContext
+        {
+            Snapshot = JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+            {
+                ["layer.path"] = singleSparsePath,
+            }),
+            OnInvoke = (cmd, args) =>
+            {
+                Assert(cmd == "layer.schema", $"Unexpected cmd in unique probe: {cmd}");
+                uniqueProbes++;
+                int tid = args.GetProperty("layer").GetProperty("tableId").GetInt32();
+                if (tid == 9)
+                {
+                    return JsonSerializer.SerializeToElement(new { table_name = "OnlyLayer", display_name = "OnlyLayer", row_count = 42 });
+                }
+
+                throw new InvalidOperationException($"Table or layer with table_id={tid} was not found.");
+            },
+        };
+        Dictionary<string, object?>? refUnique = await RoiResolver.ResolveExplicitLayerRefAsync(ctxUniqueMinimal, CancellationToken.None);
+        Assert(refUnique is not null && (int)refUnique["tableId"]! == 9 && uniqueProbes == 257,
+            $"Unique valid table fallback failed: tid={refUnique?["tableId"]}, probes={uniqueProbes} (expected 9 & 257).");
+
+        // 4. First valid table fallback (validTableCount > 1, no name/count match) -> returns firstValidTid=9 (NOT 0)
+        RoiResolver.ClearTableIdCache();
+        int firstValidProbes = 0;
+        var ctxFirstValid = new MockPluginContext
+        {
+            Snapshot = JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+            {
+                ["layer.path"] = gap8Path,
+                ["layer.name"] = "UnmatchedLayer",
+                ["layer.count"] = 999,
+            }),
+            OnInvoke = (cmd, args) =>
+            {
+                firstValidProbes++;
+                return Gap8SchemaHandler(cmd, args);
+            },
+        };
+        Dictionary<string, object?>? refFirstValid = await RoiResolver.ResolveExplicitLayerRefAsync(ctxFirstValid, CancellationToken.None);
+        Assert(refFirstValid is not null && (int)refFirstValid["tableId"]! == 9 && firstValidProbes == 257,
+            $"First valid table fallback failed: tid={refFirstValid?["tableId"]}, probes={firstValidProbes} (expected 9 & 257).");
+
+        // 4b. Explicit numeric & numeric-string layer.tableId / layer.table_id shortcuts without probing
+        var ctxExplicitStr = new MockPluginContext
+        {
+            Snapshot = JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+            {
+                ["layer.path"] = gap8Path,
+                ["layer.table_id"] = "20",
+            }),
+            OnInvoke = (_, _) => throw new InvalidOperationException("Must not probe when layer.table_id is present."),
+        };
+        Dictionary<string, object?>? refExplicitStr = await RoiResolver.ResolveExplicitLayerRefAsync(ctxExplicitStr, CancellationToken.None);
+        Assert(refExplicitStr is not null && (int)refExplicitStr["tableId"]! == 20,
+            $"Explicit string layer.table_id shortcut failed: got {refExplicitStr?["tableId"]}");
+
+        // 5. End-to-end explicit layer retry on sparse FileGDB ("No active layer" on implicit calls):
+        //    (a) ResolveFromHostAsync(CurrentLayer) -> layer.schema hits tid=20
+        //    (b) ResolveSelectionWithOverlayAsync   -> geometry.source hits tid=20 (both array+layer and string+layer fallback)
+        //    (c) TryResolveTargetDateAsync          -> sibling feature table.query hits tid=20
+        RoiResolver.ClearTableIdCache();
+        int? currentLayerExplicitTid = null;
+        int? geomExplicitTid = null;
+        int? tableQueryExplicitTid = null;
+
+        var e2eCtx = new MockPluginContext
+        {
+            Snapshot = JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+            {
+                ["layer.path"] = gap8Path,
+                ["layer.name"] = "K11",
+                ["layer.count"] = 9,
+                ["selection.ids"] = new long[] { 202 },
+                ["selection.features"] = new object[]
+                {
+                    new
+                    {
+                        id = 202,
+                        values = new Dictionary<string, object?>
+                        {
+                            ["Name"] = "SPOT_K11_440m_box",
+                            ["Description"] = "",
+                        },
+                    },
+                },
+            }),
+            OnInvoke = (cmd, args) =>
+            {
+                if (!args.TryGetProperty("layer", out JsonElement layerEl) || layerEl.ValueKind != JsonValueKind.Object)
+                {
+                    throw new InvalidOperationException("No active layer");
+                }
+
+                int tid = layerEl.GetProperty("tableId").GetInt32();
+                if (cmd == "layer.schema")
+                {
+                    JsonElement res = Gap8SchemaHandler(cmd, args);
+                    if (tid == 20)
+                    {
+                        currentLayerExplicitTid = tid;
+                    }
+
+                    return res;
+                }
+
+                if (cmd == "geometry.source")
+                {
+                    geomExplicitTid = tid;
+                    Assert(tid == 20, $"geometry.source explicit retry expected tid=20, got {tid}.");
+                    return JsonSerializer.SerializeToElement(new
+                    {
+                        crs = "EPSG:4326",
+                        features = new object[]
+                        {
+                            new
+                            {
+                                id = 202,
+                                type = "Polygon",
+                                parts = new object[]
+                                {
+                                    new
+                                    {
+                                        isClosed = true,
+                                        coordinates = new double[][]
+                                        {
+                                            [116.41, 39.91],
+                                            [116.42, 39.91],
+                                            [116.42, 39.92],
+                                            [116.41, 39.92],
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                    });
+                }
+
+                if (cmd == "table.query")
+                {
+                    tableQueryExplicitTid = tid;
+                    Assert(tid == 20, $"table.query explicit retry expected tid=20, got {tid}.");
+                    return JsonSerializer.SerializeToElement(new
+                    {
+                        rows = new object[]
+                        {
+                            new { object_id = 202, values = new Dictionary<string, object?> { ["Name"] = "SPOT_K11_440m_box", ["Description"] = "" } },
+                            new { object_id = 201, values = new Dictionary<string, object?> { ["Name"] = "SPOT_K11_center", ["Description"] = "SRC=2024-07-19" } },
+                        },
+                    });
+                }
+
+                throw new InvalidOperationException("Unexpected command: " + cmd);
+            },
+        };
+
+        // 5a. CurrentLayer via layer.schema explicit retry -> must return K11 extent (116.40..116.45), NOT K0 (110.0..110.1)
+        RoiResolutionResult layerRoi = await RoiResolver.ResolveFromHostAsync(e2eCtx, RoiMode.CurrentLayer, null, 0.0, CancellationToken.None);
+        Assert(layerRoi.Success && currentLayerExplicitTid == 20,
+            $"CurrentLayer explicit retry failed: success={layerRoi.Success}, tid={currentLayerExplicitTid}, err={layerRoi.ErrorMessage}");
+        Assert(Math.Abs(layerRoi.Bbox.MinLon - 116.40) < 1e-6 && Math.Abs(layerRoi.Bbox.MaxLat - 39.95) < 1e-6,
+            $"CurrentLayer resolved wrong sublayer extent: {layerRoi.Bbox.FormatCompact()}");
+
+        // 5b. ResolveSelectionWithOverlayAsync via geometry.source explicit retry -> tid=20
+        var (selRoi, selRings) = await RoiResolver.ResolveSelectionWithOverlayAsync(e2eCtx, bufferPercent: 0.0, minSpanMeters: 0.0, CancellationToken.None);
+        Assert(selRoi.Success && geomExplicitTid == 20 && selRings.Count == 1,
+            $"Selection explicit retry failed: success={selRoi.Success}, tid={geomExplicitTid}, rings={selRings.Count}, err={selRoi.ErrorMessage}");
+        Assert(Math.Abs(selRoi.Bbox.MinLon - 116.41) < 1e-6 && Math.Abs(selRoi.Bbox.MaxLat - 39.92) < 1e-6,
+            $"Selection bbox mismatch: {selRoi.Bbox.FormatCompact()}");
+
+        // 5b-ii. Verify stringPayload + layer fallback when host rejects array ids AND requires explicit layer
+        int? stringLayerGeomTid = null;
+        JsonElement stringPayloadPointResp = JsonSerializer.SerializeToElement(new
+        {
+            crs = "EPSG:4326",
+            features = new object[]
+            {
+                new { id = 202, type = "Point", coordinates = Gap8PointCoord },
+            },
+        });
+        var stringPayloadCtx = new MockPluginContext
+        {
+            Snapshot = e2eCtx.Snapshot,
+            OnInvoke = (cmd, args) =>
+            {
+                if (cmd == "layer.schema")
+                {
+                    return Gap8SchemaHandler(cmd, args);
+                }
+
+                if (cmd == "geometry.source")
+                {
+                    if (!args.TryGetProperty("layer", out JsonElement lEl) || lEl.ValueKind != JsonValueKind.Object)
+                    {
+                        throw new InvalidOperationException("No active layer");
+                    }
+
+                    if (!args.TryGetProperty("ids", out JsonElement idsEl) || idsEl.ValueKind != JsonValueKind.String)
+                    {
+                        throw new InvalidOperationException("ids must be JSON string");
+                    }
+
+                    stringLayerGeomTid = lEl.GetProperty("tableId").GetInt32();
+                    return stringPayloadPointResp;
+                }
+
+                throw new InvalidOperationException("Unexpected command: " + cmd);
+            },
+        };
+        var (strSelRoi, strSelRings) = await RoiResolver.ResolveSelectionWithOverlayAsync(stringPayloadCtx, 0.0, 440.0, CancellationToken.None);
+        Assert(strSelRoi.Success && stringLayerGeomTid == 20 && strSelRings.Count == 1,
+            $"stringPayload + layer fallback failed: success={strSelRoi.Success}, tid={stringLayerGeomTid}, err={strSelRoi.ErrorMessage}");
+
+        // 5c. TryResolveTargetDateAsync sibling feature table.query explicit retry -> tid=20
+        RoiResolver.TargetDateMatch dateMatch = await RoiResolver.TryResolveTargetDateAsync(e2eCtx, null, CancellationToken.None);
+        Assert(dateMatch.Found && !dateMatch.IsYearOnly && dateMatch.Date == new DateOnly(2024, 7, 19) &&
+               tableQueryExplicitTid == 20 && dateMatch.MatchedSource.Contains("SPOT_K11_center", StringComparison.Ordinal),
+            $"Sibling table.query explicit retry failed: match={dateMatch}, tid={tableQueryExplicitTid}");
+    }
+
+    private static async Task TestLargeTableIdBoundary256AndAllErrorNoCacheGuardAsync()
+    {
+        Assert(RoiResolver.MaxProbeTableId == 256, $"Expected MaxProbeTableId == 256, got {RoiResolver.MaxProbeTableId}.");
+
+        const string largeGdbPath = @"C:\data\province_large.gdb";
+        const string transientGdbPath = @"C:\data\transient_all_error.gdb";
+
+        static JsonElement LargeGdbSchemaHandler(string cmd, JsonElement args)
+        {
+            Assert(cmd == "layer.schema", $"Unexpected cmd in LargeGdbSchemaHandler: {cmd}");
+            int tid = args.GetProperty("layer").GetProperty("tableId").GetInt32();
+            if (tid is >= 9 and <= 78)
+            {
+                return JsonSerializer.SerializeToElement(new
+                {
+                    table_name = $"T{tid - 8}",
+                    display_name = $"图层_{tid - 8}",
+                    row_count = 100,
+                });
+            }
+
+            if (tid == 120)
+            {
+                return JsonSerializer.SerializeToElement(new
+                {
+                    table_name = "Parcel_120",
+                    display_name = "地块_120",
+                    row_count = 240,
+                });
+            }
+
+            if (tid == 256)
+            {
+                return JsonSerializer.SerializeToElement(new
+                {
+                    table_name = "Boundary_256",
+                    display_name = "边界_256",
+                    row_count = 512,
+                });
+            }
+
+            throw new InvalidOperationException($"Table or layer with table_id={tid} was not found in '{largeGdbPath}'.");
+        }
+
+        // 1. Large tableId=78 (>64)
+        RoiResolver.ClearTableIdCache();
+        var ctx78 = new MockPluginContext
+        {
+            Snapshot = JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+            {
+                ["layer.path"] = largeGdbPath,
+                ["layer.name"] = "T70",
+                ["layer.count"] = 100,
+            }),
+            OnInvoke = LargeGdbSchemaHandler,
+        };
+        Dictionary<string, object?>? ref78 = await RoiResolver.ResolveExplicitLayerRefAsync(ctx78, CancellationToken.None);
+        Assert(ref78 is not null && (int)ref78["tableId"]! == 78, $"Large FileGDB tid=78 failed: got {ref78?["tableId"]}");
+
+        // 2. Large tableId=120 across gap 79..119 (both by display_name and by table_name)
+        RoiResolver.ClearTableIdCache();
+        var ctx120Display = new MockPluginContext
+        {
+            Snapshot = JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+            {
+                ["layer.path"] = largeGdbPath,
+                ["layer.name"] = "地块_120",
+                ["layer.count"] = 240,
+            }),
+            OnInvoke = LargeGdbSchemaHandler,
+        };
+        Dictionary<string, object?>? ref120Display = await RoiResolver.ResolveExplicitLayerRefAsync(ctx120Display, CancellationToken.None);
+        Assert(ref120Display is not null && (int)ref120Display["tableId"]! == 120,
+            $"Large FileGDB tid=120 display_name failed: got {ref120Display?["tableId"]}");
+
+        RoiResolver.ClearTableIdCache();
+        var ctx120Table = new MockPluginContext
+        {
+            Snapshot = JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+            {
+                ["layer.path"] = largeGdbPath,
+                ["layer.name"] = "Parcel_120",
+                ["layer.count"] = 240,
+            }),
+            OnInvoke = LargeGdbSchemaHandler,
+        };
+        Dictionary<string, object?>? ref120Table = await RoiResolver.ResolveExplicitLayerRefAsync(ctx120Table, CancellationToken.None);
+        Assert(ref120Table is not null && (int)ref120Table["tableId"]! == 120,
+            $"Large FileGDB tid=120 table_name failed: got {ref120Table?["tableId"]}");
+
+        // 3. Exact inclusive upper bound tableId=256 (across gap 121..255)
+        RoiResolver.ClearTableIdCache();
+        int probes256 = 0;
+        var ctx256 = new MockPluginContext
+        {
+            Snapshot = JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+            {
+                ["layer.path"] = largeGdbPath,
+                ["layer.name"] = "Boundary_256",
+                ["layer.count"] = 512,
+            }),
+            OnInvoke = (cmd, args) =>
+            {
+                probes256++;
+                return LargeGdbSchemaHandler(cmd, args);
+            },
+        };
+        Dictionary<string, object?>? ref256 = await RoiResolver.ResolveExplicitLayerRefAsync(ctx256, CancellationToken.None);
+        Assert(ref256 is not null && (int)ref256["tableId"]! == 256 && probes256 == 257,
+            $"Inclusive boundary tid=256 failed: tid={ref256?["tableId"]}, probes={probes256} (expected 256 & 257).");
+
+        // 4. All-error no-cache guard (seenAnyValid == false):
+        //    First call: ALL 0..256 throw -> returns tableId=0 and MUST NOT cache it.
+        //    Second call (WITHOUT ClearTableIdCache): tid=20 becomes available -> probes again and returns 20.
+        //    Third call (WITHOUT ClearTableIdCache): cached 20 is returned with 0 probes.
+        RoiResolver.ClearTableIdCache();
+        bool tid20Available = false;
+        bool failIfProbed = false;
+        int call1Probes = 0;
+        int call2Probes = 0;
+
+        JsonElement transientSnap = JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+        {
+            ["layer.path"] = transientGdbPath,
+            ["layer.name"] = "K11",
+            ["layer.count"] = 9,
+        });
+
+        var transientCtx = new MockPluginContext
+        {
+            Snapshot = transientSnap,
+            OnInvoke = (cmd, args) =>
+            {
+                Assert(cmd == "layer.schema", $"Unexpected cmd: {cmd}");
+                if (failIfProbed)
+                {
+                    throw new InvalidOperationException("Cached valid tableId=20 should not trigger another probe.");
+                }
+
+                int tid = args.GetProperty("layer").GetProperty("tableId").GetInt32();
+                if (!tid20Available)
+                {
+                    call1Probes++;
+                    throw new InvalidOperationException($"Transient host error for table_id={tid}");
+                }
+
+                call2Probes++;
+                if (tid == 20)
+                {
+                    return JsonSerializer.SerializeToElement(new { table_name = "K11", display_name = "K11", row_count = 9 });
+                }
+
+                throw new InvalidOperationException($"Table {tid} not found");
+            },
+        };
+
+        Dictionary<string, object?>? allErrRef = await RoiResolver.ResolveExplicitLayerRefAsync(transientCtx, CancellationToken.None);
+        Assert(allErrRef is not null && (int)allErrRef["tableId"]! == 0 && call1Probes == 257,
+            $"All-error probe should return 0 after 257 attempts: tid={allErrRef?["tableId"]}, probes={call1Probes}");
+
+        // Now make tid=20 available WITHOUT calling ClearTableIdCache()
+        tid20Available = true;
+        Dictionary<string, object?>? recoveredRef = await RoiResolver.ResolveExplicitLayerRefAsync(transientCtx, CancellationToken.None);
+        Assert(recoveredRef is not null && (int)recoveredRef["tableId"]! == 20 && call2Probes == 21,
+            $"All-error fallback must NOT cache 0; expected recovery to tid=20 in 21 probes, got tid={recoveredRef?["tableId"]}, probes={call2Probes}");
+
+        // Confirm valid result (seenAnyValid == true) IS cached on third call
+        failIfProbed = true;
+        Dictionary<string, object?>? cachedRef = await RoiResolver.ResolveExplicitLayerRefAsync(transientCtx, CancellationToken.None);
+        Assert(cachedRef is not null && (int)cachedRef["tableId"]! == 20,
+            $"Valid resolved tid=20 should be cached on subsequent call, got {cachedRef?["tableId"]}");
+    }
+
+    private static async Task TestGeoPreviewer503ZmCoordinatesDirectGeometryAndPipelinesAsync()
+    {
+        // 1. TryReadPointXY: [x,y,z], [x,y,z,m], [x,y,null,null], {x,y,z,m}, {X,Y,z:null,m:null}, {lon,lat,z,m}
+        (string Json, double ExpX, double ExpY)[] pointSamples =
+        [
+            ("[116.35, 39.91, 48.2]", 116.35, 39.91),
+            ("[116.36, 39.92, 50.0, 12.5]", 116.36, 39.92),
+            ("[116.37, 39.93, null]", 116.37, 39.93),
+            ("[116.38, 39.94, null, null]", 116.38, 39.94),
+            ("""{"x":116.39,"y":39.95,"z":62.1,"m":3.4}""", 116.39, 39.95),
+            ("""{"X":116.40,"Y":39.96,"Z":null,"M":null}""", 116.40, 39.96),
+            ("""{"lon":116.41,"lat":39.97,"z":100.0,"m":0.0}""", 116.41, 39.97),
+        ];
+        foreach (var (json, expX, expY) in pointSamples)
+        {
+            using var doc = JsonDocument.Parse(json);
+            Assert(RoiResolver.TryReadPointXY(doc.RootElement, out double x, out double y) &&
+                   Math.Abs(x - expX) < 1e-9 && Math.Abs(y - expY) < 1e-9,
+                $"TryReadPointXY failed for {json}: got ({x}, {y})");
+        }
+
+        // 2. 6-element RFC-7946 3D extent [minX,minY,minZ,maxX,maxY,maxZ] & object extent with minZ/maxZ/minM/maxM
+        using (var ext6Doc = JsonDocument.Parse("[116.30, 39.88, 1500.0, 116.40, 39.96, 2800.0]"))
+        {
+            Assert(RoiResolver.TryReadExtentElement(ext6Doc.RootElement, out var ext6) &&
+                   Math.Abs(ext6.MinX - 116.30) < 1e-9 && Math.Abs(ext6.MinY - 39.88) < 1e-9 &&
+                   Math.Abs(ext6.MaxX - 116.40) < 1e-9 && Math.Abs(ext6.MaxY - 39.96) < 1e-9,
+                $"6-element 3D extent parse failed: {ext6}");
+        }
+
+        using (var extObjDoc = JsonDocument.Parse("""{"minX":116.31,"minY":39.89,"minZ":120.5,"maxX":116.41,"maxY":39.97,"maxZ":450.2,"minM":0.0,"maxM":99.0}"""))
+        {
+            Assert(RoiResolver.TryReadExtentElement(extObjDoc.RootElement, out var extObj) &&
+                   Math.Abs(extObj.MinX - 116.31) < 1e-9 && Math.Abs(extObj.MinY - 39.89) < 1e-9 &&
+                   Math.Abs(extObj.MaxX - 116.41) < 1e-9 && Math.Abs(extObj.MaxY - 39.97) < 1e-9,
+                $"Object 3D/4D extent parse failed: {extObj}");
+        }
+
+        JsonElement strExtSchema = JsonSerializer.SerializeToElement(new
+        {
+            extent = "[116.32, 39.90, 900.0, 116.42, 39.98, 1200.0]",
+        });
+        Assert(RoiResolver.TryExtractExtent(strExtSchema, out var parsedStrExt6) &&
+               Math.Abs(parsedStrExt6.MinX - 116.32) < 1e-9 && Math.Abs(parsedStrExt6.MaxX - 116.42) < 1e-9 &&
+               Math.Abs(parsedStrExt6.MinY - 39.90) < 1e-9 && Math.Abs(parsedStrExt6.MaxY - 39.98) < 1e-9,
+            $"Stringified 6-element extent parse failed: {parsedStrExt6}");
+
+        // 3. All 9 Z/M geometry types (PointZ, PointM, PointZM, PolylineZ, PolylineZM, LineStringZ, PolygonZ, PolygonZM, MultiPolygonZM)
+        //    covering BOTH parts-wrapped AND direct coordinates AND GeoJSON geometry.coordinates, with 3D/4D arrays, objects, and null Z/M.
+        const string allZmFeaturesJson = """
+        {
+          "crs": "EPSG:4326",
+          "features": [
+            {
+              "id": 1,
+              "type": "PointZ",
+              "parts": [
+                { "coordinates": [ [116.310, 39.890, 42.5] ] }
+              ]
+            },
+            {
+              "id": 2,
+              "type": "PointM",
+              "coordinates": { "x": 116.312, "y": 39.892, "z": null, "m": 15.2 }
+            },
+            {
+              "id": 3,
+              "type": "Feature",
+              "geometry": {
+                "type": "PointZM",
+                "coordinates": [116.314, 39.894, 55.0, null]
+              }
+            },
+            {
+              "id": 4,
+              "type": "PolylineZ",
+              "parts": [
+                {
+                  "isClosed": false,
+                  "coordinates": [
+                    [116.315, 39.895, 10.0],
+                    [116.325, 39.900, 12.0]
+                  ]
+                }
+              ]
+            },
+            {
+              "id": 5,
+              "type": "PolylineZM",
+              "coordinates": [
+                [116.320, 39.896, 11.0, 0.0],
+                [116.330, 39.902, 13.5, 120.5]
+              ]
+            },
+            {
+              "id": 6,
+              "type": "Feature",
+              "geometry": {
+                "type": "LineStringZ",
+                "coordinates": [
+                  [116.322, 39.898, 20.0],
+                  [116.335, 39.908, 25.0]
+                ]
+              }
+            },
+            {
+              "id": 7,
+              "type": "PolygonZ",
+              "parts": [
+                {
+                  "coordinates": [
+                    { "x": 116.330, "y": 39.910, "z": 30.0, "m": null },
+                    { "x": 116.345, "y": 39.910, "z": 31.0, "m": null },
+                    { "x": 116.345, "y": 39.922, "z": 32.0, "m": null },
+                    { "x": 116.330, "y": 39.922, "z": 30.5, "m": null }
+                  ]
+                }
+              ]
+            },
+            {
+              "id": 8,
+              "type": "PolygonZM",
+              "coordinates": [
+                [
+                  [116.350, 39.920, 40.0, 1.0],
+                  [116.365, 39.920, 41.0, 2.0],
+                  [116.365, 39.932, 42.0, 3.0],
+                  [116.350, 39.932, 40.5, 4.0]
+                ]
+              ]
+            },
+            {
+              "id": 9,
+              "type": "Feature",
+              "geometry": {
+                "type": "MultiPolygonZM",
+                "coordinates": [
+                  [
+                    [
+                      [116.370, 39.930, 50.0, 10.0],
+                      [116.380, 39.930, 51.0, 11.0],
+                      [116.380, 39.940, 52.0, 12.0],
+                      [116.370, 39.940, 50.5, 13.0]
+                    ]
+                  ],
+                  [
+                    [
+                      [116.382, 39.942, 60.0, 20.0],
+                      [116.390, 39.942, 61.0, 21.0],
+                      [116.390, 39.950, 62.0, 22.0],
+                      [116.382, 39.950, 60.5, 23.0]
+                    ]
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+        """;
+
+        using var allZmDoc = JsonDocument.Parse(allZmFeaturesJson);
+        JsonElement allZmResp = allZmDoc.RootElement.Clone();
+
+        var extractedRings = RoiResolver.ExtractRawFeatureRings(allZmResp, maxTotalVertices: 4000);
+        // 3 points + 3 lines + 1 PolygonZ + 1 PolygonZM + 2 rings from MultiPolygonZM = 10 rings
+        Assert(extractedRings.Count == 10, $"Expected 10 extracted Z/M rings, got {extractedRings.Count}.");
+        int closedCount = extractedRings.Count(r => r.IsClosed);
+        int openCount = extractedRings.Count(r => !r.IsClosed);
+        Assert(closedCount == 4 && openCount == 6,
+            $"Expected 4 closed (PolygonZ/PolygonZM/2xMultiPolygonZM) and 6 open (3 points + 3 lines) rings, got closed={closedCount}, open={openCount}.");
+
+        Assert(RoiResolver.TryExtractFeaturesEnvelope(allZmResp, out var zmEnv, out int zmVertexCount) &&
+               zmVertexCount == 25 &&
+               Math.Abs(zmEnv.MinX - 116.310) < 1e-6 && Math.Abs(zmEnv.MinY - 39.890) < 1e-6 &&
+               Math.Abs(zmEnv.MaxX - 116.390) < 1e-6 && Math.Abs(zmEnv.MaxY - 39.950) < 1e-6,
+            $"TryExtractFeaturesEnvelope Z/M mismatch: env={zmEnv}, vertices={zmVertexCount}");
+
+        // 4. Pipeline (a): WGS84 direct path end-to-end (selection overlay + 6-element 3D CurrentLayer extent)
+        JsonElement wgsSchema3dResp = JsonSerializer.SerializeToElement(new
+        {
+            crs = "EPSG:4326",
+            extent = Wgs3dExtent6,
+        });
+        var wgsCtx = new MockPluginContext
+        {
+            Snapshot = JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+            {
+                ["layer.name"] = "zm_wgs84_layer",
+                ["selection.ids"] = new long[] { 1, 2, 3, 4, 5, 6, 7, 8, 9 },
+            }),
+            OnInvoke = (cmd, _) => cmd switch
+            {
+                "geometry.source" => allZmResp,
+                "layer.schema" => wgsSchema3dResp,
+                _ => throw new InvalidOperationException("Unexpected command in WGS84 pipeline: " + cmd),
+            },
+        };
+
+        var (wgsRoi, wgsRings) = await RoiResolver.ResolveSelectionWithOverlayAsync(wgsCtx, bufferPercent: 0.0, minSpanMeters: 0.0, CancellationToken.None);
+        Assert(wgsRoi.Success && wgsRings.Count == 10 &&
+               Math.Abs(wgsRoi.Bbox.MinLon - 116.310) < 1e-6 && Math.Abs(wgsRoi.Bbox.MaxLon - 116.390) < 1e-6 &&
+               Math.Abs(wgsRoi.Bbox.MinLat - 39.890) < 1e-6 && Math.Abs(wgsRoi.Bbox.MaxLat - 39.950) < 1e-6,
+            $"WGS84 Z/M selection pipeline failed: success={wgsRoi.Success}, rings={wgsRings.Count}, bbox={wgsRoi.Bbox.FormatCompact()}, err={wgsRoi.ErrorMessage}");
+
+        RoiResolutionResult wgsLayerRoi = await RoiResolver.ResolveFromHostAsync(wgsCtx, RoiMode.CurrentLayer, null, 0.0, CancellationToken.None);
+        Assert(wgsLayerRoi.Success &&
+               Math.Abs(wgsLayerRoi.Bbox.MinLon - 116.30) < 1e-6 && Math.Abs(wgsLayerRoi.Bbox.MaxLon - 116.40) < 1e-6 &&
+               Math.Abs(wgsLayerRoi.Bbox.MinLat - 39.88) < 1e-6 && Math.Abs(wgsLayerRoi.Bbox.MaxLat - 39.96) < 1e-6,
+            $"WGS84 6-element 3D CurrentLayer extent failed: {wgsLayerRoi.Bbox.FormatCompact()} ({wgsLayerRoi.ErrorMessage})");
+
+        // 5. Pipeline (b): CGCS2000 Albers pure-C# inverse projection fallback (host geometry.transformBatch throws)
+        const string cgcsAlbersWkt =
+            "PROJCS[\"CGCS2000_Albers\",GEOGCS[\"CGCS2000\",DATUM[\"D_China_2000\",SPHEROID[\"CGCS2000\",6378137.0,298.257222101]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]],PROJECTION[\"Albers\"],PARAMETER[\"Central_Meridian\",105.0],PARAMETER[\"Standard_Parallel_1\",25.0],PARAMETER[\"Standard_Parallel_2\",47.0],PARAMETER[\"Latitude_Of_Origin\",0.0],UNIT[\"Meter\",1.0]]";
+
+        static (double X, double Y) ToAlbers(double lon, double lat)
+        {
+            Assert(ProjectionFallback.TryForwardProjectPoint(cgcsAlbersWkt, lon, lat, out double x, out double y),
+                $"Forward Albers projection failed for ({lon},{lat}).");
+            return (x, y);
+        }
+
+        var ap0 = ToAlbers(109.400, 37.550);
+        var ap1 = ToAlbers(109.430, 37.550);
+        var ap2 = ToAlbers(109.430, 37.575);
+        var ap3 = ToAlbers(109.400, 37.575);
+        var al0 = ToAlbers(109.405, 37.555);
+        var al1 = ToAlbers(109.425, 37.570);
+        var apt = ToAlbers(109.415, 37.562);
+
+        JsonElement albersZmResp = JsonSerializer.SerializeToElement(new
+        {
+            crs = cgcsAlbersWkt,
+            features = new object[]
+            {
+                // parts-wrapped PolygonZM with [x, y, z, m]
+                new
+                {
+                    id = 10,
+                    type = "PolygonZM",
+                    parts = new object[]
+                    {
+                        new
+                        {
+                            coordinates = new double[][]
+                            {
+                                [ap0.X, ap0.Y, 1050.0, 0.0],
+                                [ap1.X, ap1.Y, 1060.0, 10.0],
+                                [ap2.X, ap2.Y, 1070.0, 20.0],
+                                [ap3.X, ap3.Y, 1055.0, 30.0],
+                            },
+                        },
+                    },
+                },
+                // direct coordinates LineStringZ without parts wrapper
+                new
+                {
+                    id = 11,
+                    type = "LineStringZ",
+                    coordinates = new double[][]
+                    {
+                        [al0.X, al0.Y, 1100.0],
+                        [al1.X, al1.Y, 1120.0],
+                    },
+                },
+                // GeoJSON nested geometry PointZM with object {x, y, z, m}
+                new
+                {
+                    id = 12,
+                    type = "Feature",
+                    geometry = new
+                    {
+                        type = "PointZM",
+                        coordinates = new { x = apt.X, y = apt.Y, z = 1088.5, m = 7.5 },
+                    },
+                },
+            },
+        });
+
+        double albersMinX = Math.Min(Math.Min(ap0.X, ap1.X), Math.Min(ap2.X, ap3.X));
+        double albersMaxX = Math.Max(Math.Max(ap0.X, ap1.X), Math.Max(ap2.X, ap3.X));
+        double albersMinY = Math.Min(Math.Min(ap0.Y, ap1.Y), Math.Min(ap2.Y, ap3.Y));
+        double albersMaxY = Math.Max(Math.Max(ap0.Y, ap1.Y), Math.Max(ap2.Y, ap3.Y));
+
+        int albersTransformAttempts = 0;
+        var albersCtx = new MockPluginContext
+        {
+            Snapshot = JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+            {
+                ["layer.name"] = "zm_albers_layer",
+                ["selection.ids"] = new long[] { 10, 11, 12 },
+            }),
+            OnInvoke = (cmd, _) => cmd switch
+            {
+                "geometry.source" => albersZmResp,
+                "layer.schema" => JsonSerializer.SerializeToElement(new
+                {
+                    crs = cgcsAlbersWkt,
+                    extent = new[] { albersMinX, albersMinY, 950.0, albersMaxX, albersMaxY, 1450.0 },
+                }),
+                "geometry.transformBatch" => throw new InvalidOperationException($"Unsupported Albers (#{++albersTransformAttempts})"),
+                _ => throw new InvalidOperationException("Unexpected command in Albers pipeline: " + cmd),
+            },
+        };
+
+        var (albersRoi, albersRings) = await RoiResolver.ResolveSelectionWithOverlayAsync(albersCtx, bufferPercent: 0.0, minSpanMeters: 0.0, CancellationToken.None);
+        Assert(albersRoi.Success && albersTransformAttempts > 0 && albersRings.Count == 3,
+            $"Albers Z/M fallback pipeline failed: success={albersRoi.Success}, attempts={albersTransformAttempts}, rings={albersRings.Count}, err={albersRoi.ErrorMessage}");
+        Assert(albersRings[0].IsClosed && albersRings[0].Points.Count == 4 &&
+               !albersRings[1].IsClosed && albersRings[1].Points.Count == 2 &&
+               !albersRings[2].IsClosed && albersRings[2].Points.Count == 1,
+            "Albers Z/M overlay ring closed/open flags or point counts mismatch.");
+        Assert(Math.Abs(albersRings[0].Points[0].Lon - 109.400) < 1e-5 && Math.Abs(albersRings[0].Points[0].Lat - 37.550) < 1e-5 &&
+               Math.Abs(albersRings[2].Points[0].Lon - 109.415) < 1e-5 && Math.Abs(albersRings[2].Points[0].Lat - 37.562) < 1e-5,
+            $"Albers Z/M inverse projection drift: poly0={albersRings[0].Points[0]}, pt={albersRings[2].Points[0]}");
+        Assert(albersRoi.Bbox.MinLon <= 109.401 && albersRoi.Bbox.MaxLon >= 109.429 &&
+               albersRoi.Bbox.MinLat <= 37.551 && albersRoi.Bbox.MaxLat >= 37.574,
+            $"Albers Z/M ROI bbox mismatch: {albersRoi.Bbox.FormatCompact()}");
+
+        RoiResolutionResult albersLayerRoi = await RoiResolver.ResolveFromHostAsync(albersCtx, RoiMode.CurrentLayer, null, 0.0, CancellationToken.None);
+        Assert(albersLayerRoi.Success &&
+               albersLayerRoi.Bbox.MinLon <= 109.401 && albersLayerRoi.Bbox.MaxLon >= 109.429 &&
+               albersLayerRoi.Bbox.MinLat <= 37.551 && albersLayerRoi.Bbox.MaxLat >= 37.574,
+            $"Albers 6-element 3D CurrentLayer extent fallback failed: {albersLayerRoi.Bbox.FormatCompact()} ({albersLayerRoi.ErrorMessage})");
+
+        // 6. Pipeline (c): VectorOverlayRenderer produces valid closed/open overlay rings & cyan pixels for BOTH WGS84 and Albers outputs
+        static int CountCyanPixels(byte[] pngBytes)
+        {
+            Assert(PurePngEncoder.HasPngSignature(pngBytes), "Rendered overlay PNG signature invalid.");
+            DecodedRgbImage dec = WicImageDecoder.DecodeToRgb24(pngBytes);
+            int cyan = 0;
+            for (int i = 0; i < dec.Rgb24Pixels.Length; i += 3)
+            {
+                byte r = dec.Rgb24Pixels[i];
+                byte g = dec.Rgb24Pixels[i + 1];
+                byte b = dec.Rgb24Pixels[i + 2];
+                if (r < 40 && g > 200 && b > 210)
+                {
+                    cyan++;
+                }
+            }
+
+            return cyan;
+        }
+
+        const int canvasW = 160;
+        const int canvasH = 160;
+        byte[] grayRgb = new byte[canvasW * canvasH * 3];
+        Array.Fill(grayRgb, (byte)110);
+        byte[] baseCanvasPng = PurePngEncoder.EncodeRgb24(grayRgb, canvasW, canvasH);
+
+        // 6a. Render WGS84 closed rings & open rings separately and together
+        var wgsClosedOnly = wgsRings.Where(r => r.IsClosed).ToList();
+        var wgsOpenOnly = wgsRings.Where(r => !r.IsClosed && r.Points.Count >= 2).ToList();
+        int wgsClosedCyan = CountCyanPixels(VectorOverlayRenderer.RenderOverlayOnPng(
+            baseCanvasPng, wgsRoi.Bbox.ExpandByPercent(10.0), isWebMercatorProjection: true, wgsClosedOnly, centerTargetBoxMeters: 0.0, drawCrosshair: false));
+        int wgsOpenCyan = CountCyanPixels(VectorOverlayRenderer.RenderOverlayOnPng(
+            baseCanvasPng, wgsRoi.Bbox.ExpandByPercent(10.0), isWebMercatorProjection: true, wgsOpenOnly, centerTargetBoxMeters: 0.0, drawCrosshair: false));
+        Assert(wgsClosedCyan > 40 && wgsOpenCyan > 20,
+            $"WGS84 Z/M vector overlay rendered too few cyan pixels: closed={wgsClosedCyan}, open={wgsOpenCyan}");
+
+        // 6b. Render Albers-derived closed + open + point rings
+        int albersClosedCyan = CountCyanPixels(VectorOverlayRenderer.RenderOverlayOnPng(
+            baseCanvasPng, albersRoi.Bbox.ExpandByPercent(10.0), isWebMercatorProjection: true, [albersRings[0]], centerTargetBoxMeters: 0.0, drawCrosshair: false));
+        int albersOpenCyan = CountCyanPixels(VectorOverlayRenderer.RenderOverlayOnPng(
+            baseCanvasPng, albersRoi.Bbox.ExpandByPercent(10.0), isWebMercatorProjection: true, [albersRings[1]], centerTargetBoxMeters: 0.0, drawCrosshair: false));
+        int albersAllCyan = CountCyanPixels(VectorOverlayRenderer.RenderOverlayOnPng(
+            baseCanvasPng, albersRoi.Bbox.ExpandByPercent(10.0), isWebMercatorProjection: true, albersRings, centerTargetBoxMeters: 50.0, drawCrosshair: true));
+        Assert(albersClosedCyan > 40 && albersOpenCyan > 20 && albersAllCyan >= albersClosedCyan,
+            $"Albers Z/M vector overlay rendered too few cyan pixels: closed={albersClosedCyan}, open={albersOpenCyan}, all={albersAllCyan}");
+    }
+
+    private static async Task TestInvalidLayerSchemaResponsesNoFakeZeroCacheAsync()
+    {
+        // Direct predicate checks on invalid vs valid schema responses
+        Assert(!RoiResolver.IsValidLayerSchemaResponse(JsonSerializer.SerializeToElement<object?>(null)), "null schema must be invalid.");
+        Assert(!RoiResolver.IsValidLayerSchemaResponse(JsonSerializer.SerializeToElement(new { })), "empty object schema must be invalid.");
+        Assert(!RoiResolver.IsValidLayerSchemaResponse(JsonSerializer.SerializeToElement(new { error = "not found" })), "error-only schema must be invalid.");
+        Assert(!RoiResolver.IsValidLayerSchemaResponse(JsonSerializer.SerializeToElement(new { ok = false, row_count = 12 })), "ok=false schema must be invalid.");
+        Assert(!RoiResolver.IsValidLayerSchemaResponse(JsonSerializer.SerializeToElement(new { error = "table missing", table_name = "K120" })), "schema with non-empty error must be invalid.");
+        Assert(RoiResolver.IsValidLayerSchemaResponse(JsonSerializer.SerializeToElement(new { row_count = 42 })), "unnamed table with row_count must be valid.");
+        Assert(RoiResolver.IsValidLayerSchemaResponse(JsonSerializer.SerializeToElement(new { row_count = 0 })), "unnamed 0-row table with row_count=0 must be valid.");
+        Assert(RoiResolver.IsValidLayerSchemaResponse(JsonSerializer.SerializeToElement(new { error = (string?)null, table_name = "K120" })), "null error with table_name must be valid.");
+
+        // 1. All 0..256 returning null / {} / {"error":"not found"} / {"ok":false} must NOT cache fake 0,
+        // and subsequent recovery at tid=120 must probe again and hit 120!
+        var invalidPayloads = new (string Label, JsonElement Payload)[]
+        {
+            ("null", JsonSerializer.SerializeToElement<object?>(null)),
+            ("empty-obj", JsonSerializer.SerializeToElement(new { })),
+            ("error-obj", JsonSerializer.SerializeToElement(new { error = "not found" })),
+            ("ok-false", JsonSerializer.SerializeToElement(new { ok = false, error_message = "missing", row_count = 9 })),
+        };
+
+        foreach (var (label, invalidPayload) in invalidPayloads)
+        {
+            RoiResolver.ClearTableIdCache();
+            string gdbPath = $@"C:\data\recover_{label}.gdb";
+            bool recovered = false;
+            int probeCalls = 0;
+
+            var ctx = new MockPluginContext
+            {
+                Snapshot = JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+                {
+                    ["layer.path"] = gdbPath,
+                    ["layer.name"] = "Parcel_120",
+                    ["layer.count"] = 240,
+                }),
+                OnInvoke = (cmd, args) =>
+                {
+                    Assert(cmd == "layer.schema", $"Unexpected cmd: {cmd}");
+                    probeCalls++;
+                    int tid = args.GetProperty("layer").GetProperty("tableId").GetInt32();
+                    if (recovered && tid == 120)
+                    {
+                        return JsonSerializer.SerializeToElement(new { table_name = "Parcel_120", display_name = "Parcel_120", row_count = 240 });
+                    }
+
+                    return invalidPayload;
+                },
+            };
+
+            Dictionary<string, object?>? first = await RoiResolver.ResolveExplicitLayerRefAsync(ctx, CancellationToken.None);
+            Assert(first is not null && (int)first["tableId"]! == 0 && probeCalls == 257,
+                $"[{label}] All-invalid probe must scan 257 and return default 0, got tid={first?["tableId"]}, probes={probeCalls}");
+
+            recovered = true;
+            int beforeRecover = probeCalls;
+            Dictionary<string, object?>? second = await RoiResolver.ResolveExplicitLayerRefAsync(ctx, CancellationToken.None);
+            Assert(second is not null && (int)second["tableId"]! == 120 && (probeCalls - beforeRecover) == 121,
+                $"[{label}] Recovery after invalid responses must NOT use cached 0; expected tid=120 in 121 probes, got tid={second?["tableId"]}, delta={probeCalls - beforeRecover}");
+
+            int beforeCached = probeCalls;
+            Dictionary<string, object?>? third = await RoiResolver.ResolveExplicitLayerRefAsync(ctx, CancellationToken.None);
+            Assert(third is not null && (int)third["tableId"]! == 120 && probeCalls == beforeCached,
+                $"[{label}] Post-recovery call must hit TableIdCache with 0 probes, got tid={third?["tableId"]}, delta={probeCalls - beforeCached}");
+        }
+
+        // 2. Mixed invalid responses (0..119 return {} or {"error":"not found"}) + unnamed valid table at tid=120 with only row_count=42
+        RoiResolver.ClearTableIdCache();
+        int unnamedProbes = 0;
+        var unnamedCtx = new MockPluginContext
+        {
+            Snapshot = JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+            {
+                ["layer.path"] = @"C:\data\unnamed_rowcount.gdb",
+                ["layer.count"] = 42,
+            }),
+            OnInvoke = (cmd, args) =>
+            {
+                Assert(cmd == "layer.schema", $"Unexpected cmd: {cmd}");
+                unnamedProbes++;
+                int tid = args.GetProperty("layer").GetProperty("tableId").GetInt32();
+                return tid switch
+                {
+                    9 => JsonSerializer.SerializeToElement(new { row_count = 10 }),
+                    120 => JsonSerializer.SerializeToElement(new { row_count = 42 }),
+                    _ when tid % 2 == 0 => JsonSerializer.SerializeToElement(new { }),
+                    _ => JsonSerializer.SerializeToElement(new { error = "not found" }),
+                };
+            },
+        };
+        Dictionary<string, object?>? unnamedRef = await RoiResolver.ResolveExplicitLayerRefAsync(unnamedCtx, CancellationToken.None);
+        Assert(unnamedRef is not null && (int)unnamedRef["tableId"]! == 120 && unnamedProbes == 257,
+            $"Unnamed valid table row_count match with invalid neighbors failed: expected tid=120 (257 probes), got tid={unnamedRef?["tableId"]} ({unnamedProbes})");
+    }
+
+    private static async Task TestCdseTileDetailedDiagnosticsClassificationAndRedactionAsync()
+    {
+        const string clientId = "sh-t6-diag-client";
+        const string secret = "CdseSec+ret/With\"Quote\\And=Amp&Key987654321";
+        string urlEscapedSecret = Uri.EscapeDataString(secret);
+        string urlEscapedLowerSecret = urlEscapedSecret
+            .Replace("%2B", "%2b", StringComparison.Ordinal)
+            .Replace("%2F", "%2f", StringComparison.Ordinal)
+            .Replace("%5C", "%5c", StringComparison.Ordinal)
+            .Replace("%3D", "%3d", StringComparison.Ordinal);
+        string jsonEscapedSecret = JsonEncodedText.Encode(secret).ToString();
+        string mixedJsonEscapedSecret = secret
+            .Replace("\\", "\\\\", StringComparison.Ordinal)
+            .Replace("\"", "\\\"", StringComparison.Ordinal)
+            .Replace("/", "\\/", StringComparison.Ordinal)
+            .Replace("&", "\\u0026", StringComparison.Ordinal)
+            .Replace("+", "\\u002b", StringComparison.Ordinal);
+        string secretPrefix8 = secret[..8];
+        const string freeFormSentinel = "SERVER_FREEFORM_ECHO_SENTINEL_ZZ99";
+        const string firstToken = "eyJhbGciOiJSUzI1NiJ9.CDSE_TILE_FIRST_TOK_111111.sigA";
+        const string secondToken = "eyJhbGciOiJSUzI1NiJ9.CDSE_TILE_SECOND_TOK_222222.sigB";
+        const string thirdBearerToken = "eyJhbGciOiJSUzI1NiJ9.CDSE_TILE_THIRD_BEARER_333333.sigC";
+
+        byte[] tileRgb = new byte[256 * 256 * 3];
+        Array.Fill(tileRgb, (byte)96);
+        byte[] validPng = PurePngEncoder.EncodeRgb24(tileRgb, 256, 256);
+
+        void AssertDiagnosticRedacted(string? msg, string label)
+        {
+            Assert(!string.IsNullOrWhiteSpace(msg), $"[{label}] Expected non-empty diagnostic message.");
+            Assert(msg!.Length <= 200, $"[{label}] Diagnostic message exceeded 200-char cap ({msg.Length}): {msg}");
+            string[] forbidden =
+            [
+                secret,
+                urlEscapedSecret,
+                urlEscapedLowerSecret,
+                jsonEscapedSecret,
+                mixedJsonEscapedSecret,
+                secretPrefix8,
+                freeFormSentinel,
+                firstToken,
+                secondToken,
+                thirdBearerToken,
+                "CDSE_TILE_FIRST_TOK",
+                "CDSE_TILE_SECOND_TOK",
+                "CDSE_TILE_THIRD_BEARER",
+                "Bearer eyJ",
+                "%2b",
+                "%2f",
+                "\\u0026",
+            ];
+            foreach (string needle in forbidden)
+            {
+                Assert(!msg.Contains(needle, StringComparison.OrdinalIgnoreCase),
+                    $"[{label}] Diagnostic message leaked sensitive or free-form needle '{needle}': {msg}");
+            }
+        }
+
+        var creds = new CdseCredentials(clientId, secret);
+        var startDate = new DateOnly(2025, 5, 1);
+        var endDate = new DateOnly(2025, 10, 15);
+
+        int tokenCalls = 0;
+        int processCalls = 0;
+        Func<int, CancellationToken, Task<HttpResponseMessage>> tokenResponder = (callNum, _) =>
+        {
+            string issued = callNum % 2 == 1 ? firstToken : secondToken;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent($"{{\"access_token\":\"{issued}\",\"expires_in\":300}}", Encoding.UTF8, "application/json"),
+            });
+        };
+        Func<int, CancellationToken, Task<HttpResponseMessage>> processResponder = (_, _) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(validPng),
+            });
+
+        using var http = new HttpClient(new StubHttpMessageHandler((req, ct) =>
+        {
+            string url = req.RequestUri!.AbsoluteUri;
+            if (url == CopernicusCdseClient.TokenEndpoint)
+            {
+                int n = Interlocked.Increment(ref tokenCalls);
+                return tokenResponder(n, ct);
+            }
+
+            if (url == CopernicusCdseClient.ProcessEndpoint)
+            {
+                int n = Interlocked.Increment(ref processCalls);
+                return processResponder(n, ct);
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        }));
+
+        using var client = new CopernicusCdseClient(http);
+
+        // 1. Out-of-range zoom Z8 / Z15 / invalid x -> FailureCategory.None & Bytes == null, zero HTTP calls
+        foreach (var (z, x, y) in new[] { (8, 210, 97), (15, 1000, 1000), (10, -1, 388), (10, 1024, 388) })
+        {
+            StreamingTileFetchResult outRes = await client.FetchTileDetailedAsync(
+                creds, z, x, y, startDate, endDate, 20.0, RenderPreset.TrueColor, CancellationToken.None);
+            Assert(!outRes.IsSuccess && outRes.Bytes is null &&
+                   outRes.FailureCategory == StreamingTileFailureCategory.None &&
+                   outRes.DiagnosticMessage is null,
+                $"Out-of-range ({z}/{x}/{y}) expected None/null, got {outRes.FailureCategory} / '{outRes.DiagnosticMessage}'");
+            byte[]? compatOut = await client.FetchTileAsync(
+                creds, z, x, y, startDate, endDate, 20.0, RenderPreset.TrueColor, CancellationToken.None);
+            Assert(compatOut is null, "FetchTileAsync out-of-range must return null.");
+        }
+        Assert(tokenCalls == 0 && processCalls == 0, "Out-of-range tile checks must make 0 HTTP calls.");
+
+        // 2. Unconfigured credentials -> AuthFailed, zero HTTP calls
+        StreamingTileFetchResult unconfRes = await client.FetchTileDetailedAsync(
+            CdseCredentials.Empty, 10, 842, 388, startDate, endDate, 20.0, RenderPreset.TrueColor, CancellationToken.None);
+        Assert(!unconfRes.IsSuccess && unconfRes.Bytes is null &&
+               unconfRes.FailureCategory == StreamingTileFailureCategory.AuthFailed &&
+               !string.IsNullOrWhiteSpace(unconfRes.DiagnosticMessage),
+            $"Unconfigured creds expected AuthFailed, got {unconfRes.FailureCategory}");
+        Assert(await client.FetchTileAsync(
+                   CdseCredentials.Empty, 10, 842, 388, startDate, endDate, 20.0, RenderPreset.TrueColor, CancellationToken.None) is null,
+            "FetchTileAsync unconfigured must return null.");
+        Assert(tokenCalls == 0 && processCalls == 0, "Unconfigured tile check must make 0 HTTP calls.");
+
+        // 3. Process 401 -> refresh once -> still 401 -> AuthFailed (exact 2 token calls + 2 process calls) + full redaction
+        client.InvalidateTokenCache();
+        tokenCalls = 0;
+        processCalls = 0;
+        processResponder = (_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized)
+        {
+            Content = new StringContent(
+                $"401 unauthorized plain={secret} url={urlEscapedSecret} json={jsonEscapedSecret} t1={firstToken} t2={secondToken} hdr=Bearer {thirdBearerToken}",
+                Encoding.UTF8,
+                "text/plain"),
+        });
+
+        StreamingTileFetchResult auth401 = await client.FetchTileDetailedAsync(
+            creds, 10, 842, 388, startDate, endDate, 20.0, RenderPreset.TrueColor, CancellationToken.None);
+        Assert(!auth401.IsSuccess && auth401.Bytes is null && auth401.FailureCategory == StreamingTileFailureCategory.AuthFailed,
+            $"401-after-refresh expected AuthFailed, got {auth401.FailureCategory}");
+        Assert(tokenCalls == 2 && processCalls == 2,
+            $"401-after-refresh must perform exactly 2 token calls and 2 process calls, got token={tokenCalls}, process={processCalls}");
+        AssertDiagnosticRedacted(auth401.DiagnosticMessage, "Process-401-after-refresh");
+
+        // 4. Process 403 -> AuthFailed
+        processResponder = (_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden)
+        {
+            Content = new StringContent(
+                $"{{\"error\":{{\"code\":403,\"message\":\"Forbidden secret={secret} url={urlEscapedSecret} Bearer {secondToken}\"}}}}",
+                Encoding.UTF8,
+                "application/json"),
+        });
+        StreamingTileFetchResult auth403 = await client.FetchTileDetailedAsync(
+            creds, 10, 842, 388, startDate, endDate, 20.0, RenderPreset.TrueColor, CancellationToken.None);
+        Assert(!auth403.IsSuccess && auth403.FailureCategory == StreamingTileFailureCategory.AuthFailed,
+            $"Process 403 expected AuthFailed, got {auth403.FailureCategory}");
+        AssertDiagnosticRedacted(auth403.DiagnosticMessage, "Process-403");
+
+        // 5. OAuth 400 / 401 / invalid JSON / missing access_token / non-object JSON roots (null/[]/number/string/bool) -> AuthFailed
+        foreach (var (oauthLabel, oauthCode, oauthBody) in new (string, HttpStatusCode, string)[]
+        {
+            ("OAuth-400", HttpStatusCode.BadRequest, $"{{\"error\":\"invalid_client\",\"error_description\":\"{freeFormSentinel} {mixedJsonEscapedSecret} url={urlEscapedLowerSecret}\"}}"),
+            ("OAuth-401", HttpStatusCode.Unauthorized, $"{freeFormSentinel} oauth unauthorized {secret} Bearer {thirdBearerToken}"),
+            ("OAuth-InvalidJson", HttpStatusCode.OK, "{invalid-json-" + secret),
+            ("OAuth-MissingToken", HttpStatusCode.OK, "{\"expires_in\":300}"),
+            ("OAuth-JsonNull", HttpStatusCode.OK, "null"),
+            ("OAuth-JsonArray", HttpStatusCode.OK, "[]"),
+            ("OAuth-JsonNumber", HttpStatusCode.OK, "12345"),
+            ("OAuth-JsonString", HttpStatusCode.OK, "\"unexpected-string-token\""),
+            ("OAuth-JsonBool", HttpStatusCode.OK, "true"),
+        })
+        {
+            client.InvalidateTokenCache();
+            int procBefore = processCalls;
+            tokenResponder = (_, _) => Task.FromResult(new HttpResponseMessage(oauthCode)
+            {
+                Content = new StringContent(oauthBody, Encoding.UTF8, "application/json"),
+            });
+
+            StreamingTileFetchResult oauthFail = await client.FetchTileDetailedAsync(
+                creds, 10, 842, 388, startDate, endDate, 20.0, RenderPreset.TrueColor, CancellationToken.None);
+            Assert(!oauthFail.IsSuccess && oauthFail.FailureCategory == StreamingTileFailureCategory.AuthFailed,
+                $"[{oauthLabel}] Expected AuthFailed, got {oauthFail.FailureCategory}");
+            Assert(processCalls == procBefore, $"[{oauthLabel}] Process endpoint must not be called when OAuth fails.");
+            AssertDiagnosticRedacted(oauthFail.DiagnosticMessage, oauthLabel);
+        }
+
+        // Restore valid OAuth token responder
+        tokenResponder = (callNum, _) =>
+        {
+            string issued = callNum % 2 == 1 ? firstToken : secondToken;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent($"{{\"access_token\":\"{issued}\",\"expires_in\":300}}", Encoding.UTF8, "application/json"),
+            });
+        };
+
+        // 6. 429 -> RateLimited (Process 429 & OAuth 429)
+        processResponder = (_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.TooManyRequests)
+        {
+            Content = new StringContent($"rate limit 429 {secret} Bearer {firstToken}", Encoding.UTF8, "text/plain"),
+        });
+        StreamingTileFetchResult rateRes = await client.FetchTileDetailedAsync(
+            creds, 10, 842, 388, startDate, endDate, 20.0, RenderPreset.TrueColor, CancellationToken.None);
+        Assert(!rateRes.IsSuccess && rateRes.FailureCategory == StreamingTileFailureCategory.RateLimited,
+            $"Process 429 expected RateLimited, got {rateRes.FailureCategory}");
+        AssertDiagnosticRedacted(rateRes.DiagnosticMessage, "Process-429");
+
+        // 7. 500 & 503 -> ServerError
+        foreach (HttpStatusCode srvStatus in new[] { HttpStatusCode.InternalServerError, HttpStatusCode.ServiceUnavailable })
+        {
+            processResponder = (_, _) => Task.FromResult(new HttpResponseMessage(srvStatus)
+            {
+                Content = new StringContent($"upstream {(int)srvStatus} {urlEscapedSecret} Bearer {secondToken}", Encoding.UTF8, "text/plain"),
+            });
+            StreamingTileFetchResult srvRes = await client.FetchTileDetailedAsync(
+                creds, 10, 842, 388, startDate, endDate, 20.0, RenderPreset.TrueColor, CancellationToken.None);
+            Assert(!srvRes.IsSuccess && srvRes.FailureCategory == StreamingTileFailureCategory.ServerError,
+                $"Process {(int)srvStatus} expected ServerError, got {srvRes.FailureCategory}");
+            AssertDiagnosticRedacted(srvRes.DiagnosticMessage, $"Process-{(int)srvStatus}");
+        }
+
+        // 8. HttpClient timeout (non-caller TaskCanceledException) & network HttpRequestException -> TimeoutOrNetwork
+        processResponder = (_, _) => throw new TaskCanceledException($"HttpClient.Timeout of 45s elapsed ({secret})");
+        StreamingTileFetchResult timeoutRes = await client.FetchTileDetailedAsync(
+            creds, 10, 842, 388, startDate, endDate, 20.0, RenderPreset.TrueColor, CancellationToken.None);
+        Assert(!timeoutRes.IsSuccess && timeoutRes.FailureCategory == StreamingTileFailureCategory.TimeoutOrNetwork,
+            $"Non-caller TaskCanceledException expected TimeoutOrNetwork, got {timeoutRes.FailureCategory}");
+        AssertDiagnosticRedacted(timeoutRes.DiagnosticMessage, "HttpClient-Timeout");
+
+        processResponder = (_, _) => throw new HttpRequestException($"Socket reset {secret} Bearer {thirdBearerToken}");
+        StreamingTileFetchResult netRes = await client.FetchTileDetailedAsync(
+            creds, 10, 842, 388, startDate, endDate, 20.0, RenderPreset.TrueColor, CancellationToken.None);
+        Assert(!netRes.IsSuccess && netRes.FailureCategory == StreamingTileFailureCategory.TimeoutOrNetwork,
+            $"Network HttpRequestException expected TimeoutOrNetwork, got {netRes.FailureCategory}");
+        AssertDiagnosticRedacted(netRes.DiagnosticMessage, "Network-HttpRequestException");
+
+        // 9. Caller CancellationToken canceled -> MUST rethrow OperationCanceledException (not swallowed as failure)
+        using (var preCanceledCts = new CancellationTokenSource())
+        {
+            preCanceledCts.Cancel();
+            bool preThrew = false;
+            try
+            {
+                _ = await client.FetchTileDetailedAsync(
+                    creds, 10, 842, 388, startDate, endDate, 20.0, RenderPreset.TrueColor, preCanceledCts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                preThrew = true;
+            }
+            Assert(preThrew, "Pre-canceled caller token must rethrow OperationCanceledException.");
+        }
+
+        using (var inFlightCallerCts = new CancellationTokenSource())
+        {
+            processResponder = (_, ct) =>
+            {
+                inFlightCallerCts.Cancel();
+                ct.ThrowIfCancellationRequested();
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+            };
+
+            bool midFlightThrew = false;
+            try
+            {
+                _ = await client.FetchTileDetailedAsync(
+                    creds, 10, 842, 388, startDate, endDate, 20.0, RenderPreset.TrueColor, inFlightCallerCts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                midFlightThrew = true;
+            }
+            Assert(midFlightThrew, "Mid-flight caller cancellation must rethrow OperationCanceledException.");
+        }
+
+        // 10. HTTP 200 non-PNG & short bytes -> InvalidResponse
+        foreach (var (badLabel, badBytes) in new (string, byte[])[]
+        {
+            ("200-NonPngHtml", Encoding.UTF8.GetBytes("<html><body>unexpected html proxy page</body></html>")),
+            ("200-ShortBytes", [0x89, 0x50, 0x4E]),
+        })
+        {
+            processResponder = (_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(badBytes),
+            });
+            StreamingTileFetchResult bad200 = await client.FetchTileDetailedAsync(
+                creds, 10, 842, 388, startDate, endDate, 20.0, RenderPreset.TrueColor, CancellationToken.None);
+            Assert(!bad200.IsSuccess && bad200.Bytes is null &&
+                   bad200.FailureCategory == StreamingTileFailureCategory.InvalidResponse,
+                $"[{badLabel}] Expected InvalidResponse, got {bad200.FailureCategory}");
+            AssertDiagnosticRedacted(bad200.DiagnosticMessage, badLabel);
+            Assert(await client.FetchTileAsync(
+                       creds, 10, 842, 388, startDate, endDate, 20.0, RenderPreset.TrueColor, CancellationToken.None) is null,
+                $"[{badLabel}] FetchTileAsync must return null on invalid PNG.");
+        }
+
+        // 11. Cross-boundary & equivalent-encoding redaction sweep (including lowercase %2b%2f, mixed JSON \/+\u0026, and 158-char padding)
+        string directSanitizedLowerUrl = CopernicusCdseClient.SanitizeSensitiveText($"echo={urlEscapedLowerSecret}", secret);
+        Assert(!directSanitizedLowerUrl.Contains(secretPrefix8, StringComparison.OrdinalIgnoreCase) &&
+               !directSanitizedLowerUrl.Contains("%2b", StringComparison.OrdinalIgnoreCase) &&
+               directSanitizedLowerUrl.Contains("[REDACTED]", StringComparison.Ordinal),
+            $"SanitizeSensitiveText failed to redact lowercase URL-encoded secret: {directSanitizedLowerUrl}");
+
+        string directSanitizedMixedJson = CopernicusCdseClient.SanitizeSensitiveText($"msg={mixedJsonEscapedSecret}", secret);
+        Assert(!directSanitizedMixedJson.Contains(secretPrefix8, StringComparison.OrdinalIgnoreCase) &&
+               !directSanitizedMixedJson.Contains("\\u0026", StringComparison.OrdinalIgnoreCase) &&
+               directSanitizedMixedJson.Contains("[REDACTED]", StringComparison.Ordinal),
+            $"SanitizeSensitiveText failed to redact mixed JSON-escaped secret: {directSanitizedMixedJson}");
+
+        string pad158LowerUrlSnippet = CopernicusCdseClient.FormatErrorSnippet(new string('p', 158) + urlEscapedLowerSecret, 200, secret);
+        Assert(!pad158LowerUrlSnippet.Contains(secretPrefix8, StringComparison.OrdinalIgnoreCase) &&
+               pad158LowerUrlSnippet.Contains("[REDACTED]", StringComparison.Ordinal),
+            $"FormatErrorSnippet(158-pad lowercase URL) leaked prefix: {pad158LowerUrlSnippet}");
+
+        string pad158MixedJsonSnippet = CopernicusCdseClient.FormatErrorSnippet(new string('p', 158) + mixedJsonEscapedSecret, 200, secret);
+        Assert(!pad158MixedJsonSnippet.Contains(secretPrefix8, StringComparison.OrdinalIgnoreCase) &&
+               pad158MixedJsonSnippet.Contains("[REDACTED]", StringComparison.Ordinal),
+            $"FormatErrorSnippet(158-pad mixed JSON) leaked prefix: {pad158MixedJsonSnippet}");
+
+        foreach (int pad in new[] { 90, 120, 145, 158, 165, 180, 195, 215 })
+        {
+            string padding = new('x', pad);
+            string[] leakPayloads =
+            [
+                $"{{\"error\":\"invalid_request\",\"error_description\":\"{padding}{freeFormSentinel} {mixedJsonEscapedSecret} url={urlEscapedLowerSecret} t1={firstToken} t2={secondToken} Bearer {thirdBearerToken}\"}}",
+                $"{padding}{freeFormSentinel} plain={secret} url={urlEscapedLowerSecret} mix={mixedJsonEscapedSecret} t1={firstToken} t2={secondToken} Bearer {thirdBearerToken}",
+                "{\"error\":\"" + padding + "\",\"client_secret\":\"" + mixedJsonEscapedSecret,
+            ];
+
+            for (int pIdx = 0; pIdx < leakPayloads.Length; pIdx++)
+            {
+                string payloadBody = leakPayloads[pIdx];
+                processResponder = (_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden)
+                {
+                    Content = new StringContent(payloadBody, Encoding.UTF8, "text/plain"),
+                });
+                StreamingTileFetchResult procSweep = await client.FetchTileDetailedAsync(
+                    creds, 10, 842, 388, startDate, endDate, 20.0, RenderPreset.TrueColor, CancellationToken.None);
+                AssertDiagnosticRedacted(procSweep.DiagnosticMessage, $"Sweep-Proc-pad{pad}-p{pIdx}");
+
+                client.InvalidateTokenCache();
+                tokenResponder = (_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized)
+                {
+                    Content = new StringContent(payloadBody, Encoding.UTF8, "text/plain"),
+                });
+                StreamingTileFetchResult oauthSweep = await client.FetchTileDetailedAsync(
+                    creds, 10, 842, 388, startDate, endDate, 20.0, RenderPreset.TrueColor, CancellationToken.None);
+                AssertDiagnosticRedacted(oauthSweep.DiagnosticMessage, $"Sweep-OAuth-pad{pad}-p{pIdx}");
+
+                // Restore valid OAuth token responder for next iteration
+                tokenResponder = (callNum, _) =>
+                {
+                    string issued = callNum % 2 == 1 ? firstToken : secondToken;
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent($"{{\"access_token\":\"{issued}\",\"expires_in\":300}}", Encoding.UTF8, "application/json"),
+                    });
+                };
+            }
+        }
+
+        // 12. Backward compatibility of FetchTileAsync + ImageryService.ResolveStreamingTileSourceAsync dual fetchers
+        processResponder = (_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new ByteArrayContent(validPng),
+        });
+        StreamingTileFetchResult okDetailed = await client.FetchTileDetailedAsync(
+            creds, 10, 842, 388, startDate, endDate, 20.0, RenderPreset.TrueColor, CancellationToken.None);
+        Assert(okDetailed.IsSuccess && okDetailed.FailureCategory == StreamingTileFailureCategory.None &&
+               okDetailed.Bytes is not null && PurePngEncoder.HasPngSignature(okDetailed.Bytes),
+            "FetchTileDetailedAsync valid PNG should succeed.");
+
+        byte[]? okCompat = await client.FetchTileAsync(
+            creds, 10, 842, 388, startDate, endDate, 20.0, RenderPreset.TrueColor, CancellationToken.None);
+        Assert(okCompat is not null && PurePngEncoder.HasPngSignature(okCompat),
+            "FetchTileAsync backward compatibility must return valid PNG bytes on success.");
+
+        using var service = new ImageryService(http);
+        service.SetCdseCredentials(creds);
+        ImageryScene virtualScene = CopernicusCdseClient.CreateVirtualScene(startDate, endDate, 20.0);
+        StreamingTileSource? stream = await service.ResolveStreamingTileSourceAsync(
+            virtualScene, PublicTestBbox, RenderPreset.TrueColor, CancellationToken.None);
+        Assert(stream is { IsValid: true } &&
+               stream.CustomTileFetcher is not null &&
+               stream.CustomTileResultFetcher is not null,
+            "Configured CDSE ResolveStreamingTileSourceAsync must populate both CustomTileFetcher and CustomTileResultFetcher.");
+        StreamingTileFetchResult streamOk = await stream!.CustomTileResultFetcher!(10, 842, 388, CancellationToken.None);
+        Assert(streamOk.IsSuccess && PurePngEncoder.HasPngSignature(streamOk.Bytes!),
+            "CustomTileResultFetcher from ImageryService must return valid PNG.");
+    }
+
+    private static async Task TestOverlayStreamingDiagnosticThresholdThrottleRecoveryAndIsolationAsync()
+    {
+        static async Task WaitUntilAsync(Func<bool> predicate, string timeoutMessage, int timeoutMs = 2500)
+        {
+            var sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < timeoutMs)
+            {
+                if (predicate())
+                {
+                    return;
+                }
+
+                await Task.Delay(10);
+            }
+
+            Assert(predicate(), timeoutMessage);
+        }
+
+        byte[] tileRgb = new byte[256 * 256 * 3];
+        Array.Fill(tileRgb, (byte)128);
+        byte[] validPng = PurePngEncoder.EncodeRgb24(tileRgb, 256, 256);
+
+        DateTimeOffset clock = new(2026, 12, 26, 0, 0, 0, TimeSpan.Zero);
+        using var service = new ImageryService(new HttpClient());
+        var mapCtx = new MockMapPluginContext();
+        using var overlay = new MainMapBasemapOverlay(
+            mapCtx,
+            service,
+            static a => a(),
+            utcNowProvider: () => clock,
+            failedTileCooldown: TimeSpan.FromSeconds(7),
+            consecutiveFailureThreshold: 3,
+            diagnosticThrottleWindow: TimeSpan.FromSeconds(10));
+        overlay.SetEnabled(true);
+
+        object notifLock = new();
+        var events = new List<StreamingDiagnosticNotification>();
+        overlay.StreamingDiagnosticChanged += n =>
+        {
+            lock (notifLock)
+            {
+                events.Add(n);
+            }
+        };
+
+        int EventCount()
+        {
+            lock (notifLock)
+            {
+                return events.Count;
+            }
+        }
+
+        StreamingDiagnosticNotification GetEvent(int index)
+        {
+            lock (notifLock)
+            {
+                return events[index];
+            }
+        }
+
+        const string streamAKey = "cdse:20250501:20251015:20.0:TrueColor:v1";
+        var lateOldTileStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var lateOldTileGate = new TaskCompletionSource<StreamingTileFetchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var streamA = new StreamingTileSource(
+            StreamKey: streamAKey,
+            MinZoom: 9,
+            MaxZoom: 14,
+            UrlTemplate: null,
+            CustomTileResultFetcher: async (_, x, _, _) =>
+            {
+                return x switch
+                {
+                    840 or 841 or 842 or 843 =>
+                        StreamingTileFetchResult.Failure(StreamingTileFailureCategory.TimeoutOrNetwork, "连接超时或网络异常，将自动冷却后重试"),
+                    844 or 845 =>
+                        StreamingTileFetchResult.Failure(StreamingTileFailureCategory.AuthFailed, "鉴权失败（HTTP 401），请检查或重新保存 CDSE 密钥"),
+                    846 =>
+                        StreamingTileFetchResult.Success([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0xFF, 0xAA]), // corrupt PNG -> decode failure
+                    847 =>
+                        StreamingTileFetchResult.Success(validPng),
+                    899 =>
+                        await WaitOnOldStreamGateAsync(),
+                    _ =>
+                        StreamingTileFetchResult.Failure(StreamingTileFailureCategory.ServerError, "服务临时不可用（HTTP 503），将自动冷却后重试"),
+                };
+
+                async Task<StreamingTileFetchResult> WaitOnOldStreamGateAsync()
+                {
+                    lateOldTileStarted.TrySetResult(true);
+                    return await lateOldTileGate.Task;
+                }
+            });
+
+        overlay.SetStreamingTileSource(streamA);
+
+        // 1. < threshold (2 failures with threshold=3) -> 0 diagnostic notifications
+        overlay.ScheduleTileFetchForTest(streamAKey, 10, 840, 388, streamA);
+        await WaitUntilAsync(() => overlay.ConsecutiveStreamFailureCount == 1, "1st failure did not record.");
+        overlay.ScheduleTileFetchForTest(streamAKey, 10, 841, 388, streamA);
+        await WaitUntilAsync(() => overlay.ConsecutiveStreamFailureCount == 2, "2nd failure did not record.");
+        await Task.Delay(25);
+        Assert(EventCount() == 0 && !overlay.HasActiveStreamDiagnostic,
+            $"< threshold (2 failures) must emit 0 notifications, got count={EventCount()}, active={overlay.HasActiveStreamDiagnostic}.");
+
+        // 2. == threshold (3rd failure) -> 1 Failure notification with ConsecutiveFailures == 3
+        overlay.ScheduleTileFetchForTest(streamAKey, 10, 842, 388, streamA);
+        await WaitUntilAsync(() => overlay.ConsecutiveStreamFailureCount == 3 && EventCount() == 1, "3rd failure did not emit diagnostic.");
+        StreamingDiagnosticNotification e0 = GetEvent(0);
+        Assert(e0.StreamKey == streamAKey &&
+               e0.Kind == StreamingDiagnosticKind.Failure &&
+               !e0.IsRecovered &&
+               e0.FailureCategory == StreamingTileFailureCategory.TimeoutOrNetwork &&
+               e0.ConsecutiveFailures == 3 &&
+               overlay.HasActiveStreamDiagnostic,
+            $"3rd failure diagnostic mismatch: {e0}");
+
+        // 3. 4th same-category failure within throttle window (+4s < 10s) -> throttled (no duplicate)
+        clock = clock.AddSeconds(4);
+        overlay.ScheduleTileFetchForTest(streamAKey, 10, 843, 388, streamA);
+        await WaitUntilAsync(() => overlay.ConsecutiveStreamFailureCount == 4, "4th failure did not increment count.");
+        await Task.Delay(25);
+        Assert(EventCount() == 1, $"4th same-category failure within 10s throttle must not emit duplicate, got {EventCount()}.");
+
+        // 4. Category escalation within throttle window (TimeoutOrNetwork -> AuthFailed at +5s) -> emits immediately
+        clock = clock.AddSeconds(1);
+        overlay.ScheduleTileFetchForTest(streamAKey, 10, 844, 388, streamA);
+        await WaitUntilAsync(() => overlay.ConsecutiveStreamFailureCount == 5 && EventCount() == 2, "Category escalation did not emit immediately.");
+        StreamingDiagnosticNotification e1 = GetEvent(1);
+        Assert(e1.Kind == StreamingDiagnosticKind.Failure &&
+               e1.FailureCategory == StreamingTileFailureCategory.AuthFailed &&
+               e1.ConsecutiveFailures == 5,
+            $"Escalated diagnostic mismatch: {e1}");
+
+        // 5. Same-category failure after throttle window (+11s >= 10s) -> emits again
+        clock = clock.AddSeconds(11);
+        overlay.ScheduleTileFetchForTest(streamAKey, 10, 845, 388, streamA);
+        await WaitUntilAsync(() => overlay.ConsecutiveStreamFailureCount == 6 && EventCount() == 3, "Post-throttle failure did not re-emit.");
+        StreamingDiagnosticNotification e2 = GetEvent(2);
+        Assert(e2.Kind == StreamingDiagnosticKind.Failure &&
+               e2.FailureCategory == StreamingTileFailureCategory.AuthFailed &&
+               e2.ConsecutiveFailures == 6,
+            $"Post-throttle diagnostic mismatch: {e2}");
+
+        // 6. Corrupt PNG decode failure on CustomTileResultFetcher -> classified as InvalidResponse
+        clock = clock.AddSeconds(1);
+        overlay.ScheduleTileFetchForTest(streamAKey, 10, 846, 388, streamA);
+        await WaitUntilAsync(() => overlay.ConsecutiveStreamFailureCount == 7 && EventCount() == 4, "Corrupt PNG decode failure did not emit InvalidResponse.");
+        StreamingDiagnosticNotification e3 = GetEvent(3);
+        Assert(e3.Kind == StreamingDiagnosticKind.Failure &&
+               e3.FailureCategory == StreamingTileFailureCategory.InvalidResponse &&
+               e3.ConsecutiveFailures == 7 &&
+               !overlay.HasCachedTilePixels(streamAKey, 10, 846, 388),
+            $"Corrupt PNG decode diagnostic mismatch: {e3}");
+
+        // 7. Valid tile success for same StreamKey -> resets count to 0 and emits 1 Recovered notification
+        overlay.ScheduleTileFetchForTest(streamAKey, 10, 847, 388, streamA);
+        await WaitUntilAsync(
+            () => overlay.HasCachedTilePixels(streamAKey, 10, 847, 388) &&
+                  overlay.ConsecutiveStreamFailureCount == 0 &&
+                  !overlay.HasActiveStreamDiagnostic &&
+                  EventCount() == 5,
+            "Valid tile success did not recover diagnostic state.");
+        StreamingDiagnosticNotification e4 = GetEvent(4);
+        Assert(e4.StreamKey == streamAKey &&
+               e4.Kind == StreamingDiagnosticKind.Recovered &&
+               e4.IsRecovered &&
+               e4.ConsecutiveFailures == 0,
+            $"Recovered notification mismatch: {e4}");
+
+        // 8. Late failure from old StreamKey after switching to new StreamKey -> ignored (neither increments new stream count, emits, nor pollutes cooldown cache)
+        overlay.ScheduleTileFetchForTest(streamAKey, 10, 899, 388, streamA);
+        await lateOldTileStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        const string streamBKey = "cdse:20250501:20251015:20.0:SWIR:v1";
+        var streamB = new StreamingTileSource(
+            StreamKey: streamBKey,
+            MinZoom: 9,
+            MaxZoom: 14,
+            UrlTemplate: null,
+            CustomTileResultFetcher: (_, _, _, _) =>
+                Task.FromResult(StreamingTileFetchResult.Failure(StreamingTileFailureCategory.RateLimited, "请求触发限流（HTTP 429），将自动冷却后重试")));
+        overlay.SetStreamingTileSource(streamB);
+        int eventsAfterSwitchToB = EventCount();
+
+        lateOldTileGate.TrySetResult(
+            StreamingTileFetchResult.Failure(StreamingTileFailureCategory.AuthFailed, "late old stream failure"));
+        await Task.Delay(50);
+        Assert(overlay.CurrentStreamKey == streamBKey &&
+               overlay.ConsecutiveStreamFailureCount == 0 &&
+               overlay.FailedTileCooldownCount == 0 &&
+               !overlay.HasActiveStreamDiagnostic &&
+               EventCount() == eventsAfterSwitchToB,
+            $"Late failure from old StreamKey must not pollute new stream or cooldown cache: count={overlay.ConsecutiveStreamFailureCount}, cooldown={overlay.FailedTileCooldownCount}, events={EventCount()} vs {eventsAfterSwitchToB}");
+
+        // 8b. Regression (Codex R1 #2): A -> B -> A same-key re-entry must isolate old generation failures
+        int abaStartedCount = 0;
+        var abaAllStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var abaReleaseGate = new TaskCompletionSource<StreamingTileFetchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int clearHangStartedCount = 0;
+        var clearHangAllStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var clearHangReleaseGate = new TaskCompletionSource<StreamingTileFetchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var oldSuccessStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var oldSuccessReleaseGate = new TaskCompletionSource<StreamingTileFetchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var streamGenTest = new StreamingTileSource(
+            StreamKey: streamAKey,
+            MinZoom: 9,
+            MaxZoom: 14,
+            UrlTemplate: null,
+            CustomTileResultFetcher: async (_, x, _, _) =>
+            {
+                if (x is 901 or 902 or 903)
+                {
+                    if (Interlocked.Increment(ref abaStartedCount) == 3)
+                    {
+                        abaAllStarted.TrySetResult(true);
+                    }
+
+                    return await abaReleaseGate.Task;
+                }
+
+                if (x is 911 or 912 or 913)
+                {
+                    if (Interlocked.Increment(ref clearHangStartedCount) == 3)
+                    {
+                        clearHangAllStarted.TrySetResult(true);
+                    }
+
+                    return await clearHangReleaseGate.Task;
+                }
+
+                if (x == 920)
+                {
+                    oldSuccessStarted.TrySetResult(true);
+                    return await oldSuccessReleaseGate.Task;
+                }
+
+                return StreamingTileFetchResult.Failure(StreamingTileFailureCategory.ServerError, "服务临时不可用（HTTP 503），将自动冷却后重试");
+            });
+
+        overlay.SetStreamingTileSource(streamGenTest);
+        overlay.ScheduleTileFetchForTest(streamAKey, 10, 901, 388, streamGenTest);
+        overlay.ScheduleTileFetchForTest(streamAKey, 10, 902, 388, streamGenTest);
+        overlay.ScheduleTileFetchForTest(streamAKey, 10, 903, 388, streamGenTest);
+        await abaAllStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        // Switch A -> B -> A (same StreamKey, new generation)
+        overlay.SetStreamingTileSource(streamB);
+        overlay.SetStreamingTileSource(streamGenTest);
+        int eventsAfterAba = EventCount();
+
+        abaReleaseGate.TrySetResult(
+            StreamingTileFetchResult.Failure(StreamingTileFailureCategory.AuthFailed, "stale A->B->A failure"));
+        await Task.Delay(60);
+        Assert(overlay.CurrentStreamKey == streamAKey &&
+               overlay.ConsecutiveStreamFailureCount == 0 &&
+               overlay.FailedTileCooldownCount == 0 &&
+               !overlay.HasActiveStreamDiagnostic &&
+               EventCount() == eventsAfterAba,
+            $"A->B->A re-entry must ignore stale gen failures: count={overlay.ConsecutiveStreamFailureCount}, cooldown={overlay.FailedTileCooldownCount}, events={EventCount()} vs {eventsAfterAba}");
+
+        // 8c. Regression (Codex R1 #2): ClearFailedTiles() while requests are in flight must discard stale completions
+        overlay.ScheduleTileFetchForTest(streamAKey, 10, 911, 388, streamGenTest);
+        overlay.ScheduleTileFetchForTest(streamAKey, 10, 912, 388, streamGenTest);
+        overlay.ScheduleTileFetchForTest(streamAKey, 10, 913, 388, streamGenTest);
+        await clearHangAllStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        overlay.ClearFailedTiles();
+        int eventsAfterInFlightClear = EventCount();
+
+        clearHangReleaseGate.TrySetResult(
+            StreamingTileFetchResult.Failure(StreamingTileFailureCategory.RateLimited, "stale post-ClearFailedTiles failure"));
+        await Task.Delay(60);
+        Assert(overlay.ConsecutiveStreamFailureCount == 0 &&
+               overlay.FailedTileCooldownCount == 0 &&
+               !overlay.HasActiveStreamDiagnostic &&
+               EventCount() == eventsAfterInFlightClear,
+            $"In-flight requests released after ClearFailedTiles() must be discarded: count={overlay.ConsecutiveStreamFailureCount}, cooldown={overlay.FailedTileCooldownCount}");
+
+        // 8d. Regression (Codex R1 #2): Old-generation success interleaved with new-generation failures must not reset failure count or cache stale tile
+        overlay.ScheduleTileFetchForTest(streamAKey, 10, 920, 388, streamGenTest);
+        await oldSuccessStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        overlay.ClearFailedTiles(); // advances stream generation
+        int eventsBeforeInterleave = EventCount();
+
+        overlay.ScheduleTileFetchForTest(streamAKey, 10, 921, 388, streamGenTest);
+        overlay.ScheduleTileFetchForTest(streamAKey, 10, 922, 388, streamGenTest);
+        await WaitUntilAsync(() => overlay.ConsecutiveStreamFailureCount == 2, "New generation 2 failures did not record.");
+
+        // Release old-generation success between 2nd and 3rd new-generation failures
+        oldSuccessReleaseGate.TrySetResult(StreamingTileFetchResult.Success(validPng));
+        await Task.Delay(50);
+        Assert(!overlay.HasCachedTilePixels(streamAKey, 10, 920, 388) &&
+               overlay.ConsecutiveStreamFailureCount == 2 &&
+               EventCount() == eventsBeforeInterleave,
+            $"Old-generation success must not pollute cache or reset new-generation failure count (count={overlay.ConsecutiveStreamFailureCount}, cached={overlay.HasCachedTilePixels(streamAKey, 10, 920, 388)}).");
+
+        // 3rd new-generation failure must still hit threshold=3 and emit Failure
+        overlay.ScheduleTileFetchForTest(streamAKey, 10, 923, 388, streamGenTest);
+        await WaitUntilAsync(() => overlay.ConsecutiveStreamFailureCount == 3 && EventCount() == eventsBeforeInterleave + 1,
+            "3rd new-generation failure did not emit diagnostic after old-generation success.");
+        StreamingDiagnosticNotification interleaveFailEvt = GetEvent(eventsBeforeInterleave);
+        Assert(interleaveFailEvt is { StreamKey: streamAKey, Kind: StreamingDiagnosticKind.Failure, ConsecutiveFailures: 3 } &&
+               interleaveFailEvt.StreamGeneration > 0 &&
+               interleaveFailEvt.Sequence > 0 &&
+               overlay.IsDiagnosticStillCurrent(interleaveFailEvt) &&
+               overlay.TryGetActiveStreamingDiagnostic() == interleaveFailEvt,
+            $"Expected current Failure notification with generation/sequence metadata, got {interleaveFailEvt}");
+
+        // 8e. Regression (Codex R2 #1 & #2): Same-tile race under ClearFailedTiles() and A->B->A (structured + legacy) must preserve cached=False / cooldown=3 / failures=3, and invalidate stale notification sequence
+        foreach (bool useAba in new[] { false, true })
+        {
+            var sameTileStart = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var sameTileGate = new TaskCompletionSource<StreamingTileFetchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int sameTileCalls = 0;
+            var raceStream = new StreamingTileSource(
+                StreamKey: streamAKey,
+                MinZoom: 9,
+                MaxZoom: 14,
+                UrlTemplate: null,
+                CustomTileResultFetcher: async (_, x, _, _) =>
+                {
+                    if (x == 930 && Interlocked.Increment(ref sameTileCalls) == 1)
+                    {
+                        sameTileStart.TrySetResult(true);
+                        return await sameTileGate.Task;
+                    }
+
+                    return StreamingTileFetchResult.Failure(StreamingTileFailureCategory.RateLimited, "请求触发限流（HTTP 429），将自动冷却后重试");
+                });
+
+            overlay.SetStreamingTileSource(raceStream);
+            overlay.ScheduleTileFetchForTest(streamAKey, 10, 930, 388, raceStream);
+            await sameTileStart.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+            if (useAba)
+            {
+                overlay.SetStreamingTileSource(streamB);
+                overlay.SetStreamingTileSource(raceStream);
+            }
+            else
+            {
+                overlay.ClearFailedTiles();
+            }
+
+            // New generation fails on the exact same tile (930) plus two neighbors (931, 932)
+            overlay.ScheduleTileFetchForTest(streamAKey, 10, 930, 388, raceStream);
+            overlay.ScheduleTileFetchForTest(streamAKey, 10, 931, 388, raceStream);
+            overlay.ScheduleTileFetchForTest(streamAKey, 10, 932, 388, raceStream);
+            await WaitUntilAsync(
+                () => overlay.FailedTileCooldownCount == 3 &&
+                      overlay.ConsecutiveStreamFailureCount == 3 &&
+                      overlay.HasActiveStreamDiagnostic,
+                $"[{useAba}] New generation 3 failures did not settle.");
+
+            StreamingDiagnosticNotification? activeBeforeRelease = overlay.TryGetActiveStreamingDiagnostic();
+            Assert(activeBeforeRelease is not null && overlay.IsDiagnosticStillCurrent(activeBeforeRelease),
+                $"[{useAba}] Expected active diagnostic before releasing stale success.");
+
+            // Release stale old-generation success on tile 930 -> MUST NOT write cache or remove tile 930 from _failedTiles!
+            sameTileGate.TrySetResult(StreamingTileFetchResult.Success(validPng));
+            await Task.Delay(60);
+            Assert(!overlay.HasCachedTilePixels(streamAKey, 10, 930, 388) &&
+                   overlay.FailedTileCooldownCount == 3 &&
+                   overlay.ConsecutiveStreamFailureCount == 3 &&
+                   overlay.HasActiveStreamDiagnostic &&
+                   overlay.IsDiagnosticStillCurrent(activeBeforeRelease!),
+                $"[{useAba}] Stale success corrupted new generation: cached={overlay.HasCachedTilePixels(streamAKey, 10, 930, 388)}, cooldown={overlay.FailedTileCooldownCount}, failures={overlay.ConsecutiveStreamFailureCount}");
+
+            // After ClearFailedTiles(), previously captured Failure notification MUST no longer be current
+            overlay.ClearFailedTiles();
+            Assert(!overlay.IsDiagnosticStillCurrent(activeBeforeRelease!) &&
+                   overlay.TryGetActiveStreamingDiagnostic() is null,
+                $"[{useAba}] ClearFailedTiles() must invalidate IsDiagnosticStillCurrent and TryGetActiveStreamingDiagnostic.");
+        }
+
+        // Legacy CustomTileFetcher branch atomic commit isolation under ClearFailedTiles()
+        var legacyStart = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var legacyGate = new TaskCompletionSource<byte[]?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int legacyCalls = 0;
+        const string legacyRaceKey = "eox:2025:r3-legacy-race";
+        var legacyRaceStream = new StreamingTileSource(
+            StreamKey: legacyRaceKey,
+            MinZoom: 1,
+            MaxZoom: 14,
+            UrlTemplate: null,
+            CustomTileFetcher: async (_, x, _, _) =>
+            {
+                if (x == 935 && Interlocked.Increment(ref legacyCalls) == 1)
+                {
+                    legacyStart.TrySetResult(true);
+                    return await legacyGate.Task;
+                }
+
+                return null;
+            });
+        overlay.SetStreamingTileSource(legacyRaceStream);
+        overlay.ScheduleTileFetchForTest(legacyRaceKey, 10, 935, 388, legacyRaceStream);
+        await legacyStart.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        overlay.ClearFailedTiles();
+        overlay.ScheduleTileFetchForTest(legacyRaceKey, 10, 935, 388, legacyRaceStream);
+        overlay.ScheduleTileFetchForTest(legacyRaceKey, 10, 936, 388, legacyRaceStream);
+        overlay.ScheduleTileFetchForTest(legacyRaceKey, 10, 937, 388, legacyRaceStream);
+        await WaitUntilAsync(() => overlay.FailedTileCooldownCount == 3, "Legacy new generation 3 failures did not settle.");
+        legacyGate.TrySetResult(validPng);
+        await Task.Delay(60);
+        Assert(!overlay.HasCachedTilePixels(legacyRaceKey, 10, 935, 388) &&
+               overlay.FailedTileCooldownCount == 3,
+            $"Legacy stale success corrupted cache/cooldown: cached={overlay.HasCachedTilePixels(legacyRaceKey, 10, 935, 388)}, cooldown={overlay.FailedTileCooldownCount}");
+
+        overlay.SetStreamingTileSource(streamB);
+        eventsAfterSwitchToB = EventCount();
+
+        // 9a. ClearFailedTiles() immediately resets count and emits Cleared when active
+        overlay.ScheduleTileFetchForTest(streamBKey, 10, 850, 388, streamB);
+        overlay.ScheduleTileFetchForTest(streamBKey, 10, 851, 388, streamB);
+        overlay.ScheduleTileFetchForTest(streamBKey, 10, 852, 388, streamB);
+        await WaitUntilAsync(() => overlay.HasActiveStreamDiagnostic && EventCount() == eventsAfterSwitchToB + 1,
+            "streamB 3 failures did not activate diagnostic.");
+
+        overlay.ClearFailedTiles();
+        Assert(overlay.ConsecutiveStreamFailureCount == 0 &&
+               !overlay.HasActiveStreamDiagnostic &&
+               EventCount() == eventsAfterSwitchToB + 2 &&
+               GetEvent(eventsAfterSwitchToB + 1) is { StreamKey: streamBKey, Kind: StreamingDiagnosticKind.Cleared, IsRecovered: true },
+            "ClearFailedTiles must reset count and emit Cleared.");
+
+        // 9b. SetStreamingTileSource switch / null immediately resets count and emits Cleared when active
+        overlay.ScheduleTileFetchForTest(streamBKey, 10, 850, 388, streamB);
+        overlay.ScheduleTileFetchForTest(streamBKey, 10, 851, 388, streamB);
+        overlay.ScheduleTileFetchForTest(streamBKey, 10, 852, 388, streamB);
+        int expectedAfterSecondBFail = eventsAfterSwitchToB + 3;
+        await WaitUntilAsync(() => overlay.HasActiveStreamDiagnostic && EventCount() == expectedAfterSecondBFail,
+            "streamB second failure burst did not activate diagnostic.");
+
+        overlay.SetStreamingTileSource(null);
+        Assert(overlay.ConsecutiveStreamFailureCount == 0 &&
+               !overlay.HasActiveStreamDiagnostic &&
+               EventCount() == expectedAfterSecondBFail + 1 &&
+               GetEvent(expectedAfterSecondBFail) is { StreamKey: streamBKey, Kind: StreamingDiagnosticKind.Cleared },
+            "SetStreamingTileSource(null) must reset count and emit Cleared.");
+
+        // 9c. SetEnabled(false) immediately resets count and emits Cleared when active
+        var postDisposeStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var postDisposeGate = new TaskCompletionSource<StreamingTileFetchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        const string streamCKey = "cdse:20250501:20251015:20.0:NDVI:v1";
+        var streamC = new StreamingTileSource(
+            StreamKey: streamCKey,
+            MinZoom: 9,
+            MaxZoom: 14,
+            UrlTemplate: null,
+            CustomTileResultFetcher: async (_, x, _, _) =>
+            {
+                if (x == 898)
+                {
+                    postDisposeStarted.TrySetResult(true);
+                    return await postDisposeGate.Task;
+                }
+
+                return StreamingTileFetchResult.Failure(StreamingTileFailureCategory.ServerError, "服务临时不可用（HTTP 503），将自动冷却后重试");
+            });
+
+        overlay.SetStreamingTileSource(streamC);
+        overlay.ScheduleTileFetchForTest(streamCKey, 10, 860, 388, streamC);
+        overlay.ScheduleTileFetchForTest(streamCKey, 10, 861, 388, streamC);
+        overlay.ScheduleTileFetchForTest(streamCKey, 10, 862, 388, streamC);
+        int expectedAfterCFail1 = expectedAfterSecondBFail + 2;
+        await WaitUntilAsync(() => overlay.HasActiveStreamDiagnostic && EventCount() == expectedAfterCFail1,
+            "streamC failure burst did not activate diagnostic.");
+
+        overlay.SetEnabled(false);
+        Assert(overlay.ConsecutiveStreamFailureCount == 0 &&
+               !overlay.HasActiveStreamDiagnostic &&
+               EventCount() == expectedAfterCFail1 + 1 &&
+               GetEvent(expectedAfterCFail1) is { StreamKey: streamCKey, Kind: StreamingDiagnosticKind.Cleared },
+            "SetEnabled(false) must reset count and emit Cleared.");
+
+        // 10. Dispose() -> clears state and emits ZERO notifications during or after Dispose() (even if late fetches finish)
+        overlay.SetEnabled(true);
+        overlay.SetStreamingTileSource(streamC);
+        overlay.ScheduleTileFetchForTest(streamCKey, 10, 870, 388, streamC);
+        overlay.ScheduleTileFetchForTest(streamCKey, 10, 871, 388, streamC);
+        overlay.ScheduleTileFetchForTest(streamCKey, 10, 872, 388, streamC);
+        int expectedBeforeDispose = expectedAfterCFail1 + 2;
+        await WaitUntilAsync(() => overlay.HasActiveStreamDiagnostic && EventCount() == expectedBeforeDispose,
+            "streamC pre-dispose failure burst did not activate diagnostic.");
+
+        overlay.ScheduleTileFetchForTest(streamCKey, 10, 898, 388, streamC);
+        await postDisposeStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        int countBeforeDispose = EventCount();
+        overlay.Dispose();
+        overlay.Dispose(); // idempotent
+
+        postDisposeGate.TrySetResult(
+            StreamingTileFetchResult.Failure(StreamingTileFailureCategory.AuthFailed, "late failure after dispose"));
+        await Task.Delay(40);
+        Assert(EventCount() == countBeforeDispose,
+            $"Dispose() must emit ZERO notifications during or after Dispose (before={countBeforeDispose}, after={EventCount()}).");
+    }
+
+    private static void TestPanelStatusBarStreamingDiagnosticLinkageAndNonClobber(string outDir)
+    {
+        const string secret = "PANEL+CDSE/SUPER&SECRET_778899";
+        string urlEscapedLowerSecret = Uri.EscapeDataString(secret)
+            .Replace("%2B", "%2b", StringComparison.Ordinal)
+            .Replace("%2F", "%2f", StringComparison.Ordinal)
+            .Replace("%26", "%26", StringComparison.Ordinal);
+        string mixedJsonSecret = secret
+            .Replace("/", "\\/", StringComparison.Ordinal)
+            .Replace("&", "\\u0026", StringComparison.Ordinal);
+        const string panelFreeFormSentinel = "PANEL_FREEFORM_ECHO_SHOULD_NEVER_SHOW";
+        const string token = "eyJhbGciOiJSUzI1NiJ9.PANEL_MOCK_JWT_556677.sig";
+        byte[] tileRgb = new byte[256 * 256 * 3];
+        Array.Fill(tileRgb, (byte)120);
+        byte[] validPng = PurePngEncoder.EncodeRgb24(tileRgb, 256, 256);
+
+        // failMode: 1 = 401 fail, 2 = 429 fail echoing lowercase URL + mixed JSON secret, 3 = timeout, 0 = 200 valid PNG
+        int failMode = 1;
+        TaskCompletionSource<bool>? lateProcessGate = null;
+        ManualResetEventSlim? lateProcessStarted = null;
+        int lateProcessStartedCount = 0;
+        int lateProcessExpectedStarts = 1;
+        using var mockHttp = new HttpClient(new StubHttpMessageHandler(async (req, ct) =>
+        {
+            string url = req.RequestUri!.AbsoluteUri;
+            if (url == CopernicusCdseClient.TokenEndpoint)
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent($"{{\"access_token\":\"{token}\",\"expires_in\":600}}", Encoding.UTF8, "application/json"),
+                };
+            }
+
+            if (url == CopernicusCdseClient.ProcessEndpoint)
+            {
+                TaskCompletionSource<bool>? gate = Volatile.Read(ref lateProcessGate);
+                if (gate is not null)
+                {
+                    if (Interlocked.Increment(ref lateProcessStartedCount) >= Volatile.Read(ref lateProcessExpectedStarts))
+                    {
+                        lateProcessStarted?.Set();
+                    }
+
+                    await gate.Task.WaitAsync(ct).ConfigureAwait(false);
+                }
+
+                int mode = Volatile.Read(ref failMode);
+                if (mode == 1)
+                {
+                    return new HttpResponseMessage(HttpStatusCode.Unauthorized)
+                    {
+                        Content = new StringContent($"{panelFreeFormSentinel} secret={secret} url={urlEscapedLowerSecret} mix={mixedJsonSecret} Bearer {token}", Encoding.UTF8, "text/plain"),
+                    };
+                }
+
+                if (mode == 2)
+                {
+                    return new HttpResponseMessage(HttpStatusCode.TooManyRequests)
+                    {
+                        Content = new StringContent($"{panelFreeFormSentinel} rate_limit url={urlEscapedLowerSecret} mix={mixedJsonSecret} Bearer {token}", Encoding.UTF8, "text/plain"),
+                    };
+                }
+
+                if (mode == 3)
+                {
+                    throw new TaskCanceledException($"{panelFreeFormSentinel} simulated HttpClient timeout {urlEscapedLowerSecret}");
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(validPng),
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        }));
+
+        string panelDataDir = Path.Combine(outDir, "t6_panel_cdse_diag_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(panelDataDir);
+        string credFile = CdseCredentialStore.GetPrivateFilePath(panelDataDir);
+        CdseCredentialStore.SavePrivateFile(credFile, new CdseCredentials("sh-panel-client", secret));
+
+        SynchronizationContext? prevSyncCtx = SynchronizationContext.Current;
+        using var uiQueue = new BlockingCollection<(SendOrPostCallback Callback, object? State)>();
+        var pumpSyncCtx = new InlinePumpSynchronizationContext(uiQueue);
+        SynchronizationContext.SetSynchronizationContext(pumpSyncCtx);
+
+        void DrainPendingUiWork()
+        {
+            while (uiQueue.TryTake(out var item))
+            {
+                item.Callback(item.State);
+            }
+        }
+
+        void PumpUntil(Func<bool> predicate, string timeoutMessage, int timeoutMs = 3000)
+        {
+            var sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < timeoutMs)
+            {
+                DrainPendingUiWork();
+                if (predicate())
+                {
+                    DrainPendingUiWork();
+                    return;
+                }
+
+                if (uiQueue.TryTake(out var work, TimeSpan.FromMilliseconds(10)))
+                {
+                    work.Callback(work.State);
+                }
+            }
+
+            DrainPendingUiWork();
+            Assert(predicate(), timeoutMessage);
+        }
+
+        try
+        {
+            using var service = new ImageryService(mockHttp);
+            var mapCtx = new MockMapPluginContext
+            {
+                Paths = new PluginPaths(panelDataDir, panelDataDir, panelDataDir),
+            };
+            using var panel = new ImageryPanelControl(mapCtx, service, inlineUiDispatchForTest: true);
+            panel.SelectSourceForTest(ImagerySource.CopernicusCdse);
+
+            ImageryScene cdseScene = CopernicusCdseClient.CreateVirtualScene(new DateOnly(2025, 5, 1), new DateOnly(2025, 10, 15), 20.0);
+            StreamingTileSource? cdseStream = service.ResolveStreamingTileSourceAsync(
+                cdseScene, PublicTestBbox, RenderPreset.TrueColor, CancellationToken.None)
+                .WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+            Assert(cdseStream is { IsValid: true } && cdseStream.CustomTileResultFetcher is not null,
+                "Expected valid CDSE StreamingTileSource with CustomTileResultFetcher.");
+
+            panel.SetStreamingSourceForTest(cdseStream);
+            MainMapBasemapOverlay overlay = panel.MainMapOverlayForTest;
+
+            void TriggerThreeFailuresAndWaitForWarning(int baseX, string label)
+            {
+                Volatile.Write(ref failMode, 1);
+                overlay.ClearFailedTiles();
+                DrainPendingUiWork();
+                overlay.ScheduleTileFetchForTest(cdseStream!.StreamKey, 10, baseX, 388, cdseStream);
+                overlay.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, baseX + 1, 388, cdseStream);
+                overlay.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, baseX + 2, 388, cdseStream);
+                PumpUntil(
+                    () => overlay.HasActiveStreamDiagnostic &&
+                          panel.StatusTextForTest.StartsWith("⚠ CDSE 瓦片加载受阻：", StringComparison.Ordinal),
+                    $"[{label}] Expected CDSE status bar warning after 3 failures, got: '{panel.StatusTextForTest}'");
+            }
+
+            // 1. Trigger 3 CDSE tile failures (401 + 429 echoing lowercase %2b%2f & mixed \/+\u0026) -> sanitized fixed warning, ZERO server free-form text
+            TriggerThreeFailuresAndWaitForWarning(840, "Initial-3-Failures");
+            Assert(!panel.StatusTextForTest.Contains(secret, StringComparison.OrdinalIgnoreCase) &&
+                   !panel.StatusTextForTest.Contains(urlEscapedLowerSecret, StringComparison.OrdinalIgnoreCase) &&
+                   !panel.StatusTextForTest.Contains(mixedJsonSecret, StringComparison.OrdinalIgnoreCase) &&
+                   !panel.StatusTextForTest.Contains(panelFreeFormSentinel, StringComparison.OrdinalIgnoreCase) &&
+                   !panel.StatusTextForTest.Contains(token, StringComparison.OrdinalIgnoreCase) &&
+                   !panel.StatusTextForTest.Contains("PANEL_MOCK_JWT", StringComparison.OrdinalIgnoreCase),
+                $"Status bar leaked secret, encoded secret, token, or server free-form text: {panel.StatusTextForTest}");
+
+            // 1b. Regression (Codex R1 #1): 3 consecutive 429 responses echoing lowercase %2b%2f + mixed JSON escapes through full Service->Overlay->Panel chain
+            Volatile.Write(ref failMode, 2);
+            overlay.ClearFailedTiles();
+            DrainPendingUiWork();
+            overlay.ScheduleTileFetchForTest(cdseStream!.StreamKey, 10, 845, 388, cdseStream);
+            overlay.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, 846, 388, cdseStream);
+            overlay.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, 847, 388, cdseStream);
+            PumpUntil(
+                () => overlay.HasActiveStreamDiagnostic &&
+                      panel.StatusTextForTest.Contains("429", StringComparison.Ordinal),
+                $"Expected fixed 429 CDSE warning, got: '{panel.StatusTextForTest}'");
+            Assert(!panel.StatusTextForTest.Contains(secret, StringComparison.OrdinalIgnoreCase) &&
+                   !panel.StatusTextForTest.Contains(urlEscapedLowerSecret, StringComparison.OrdinalIgnoreCase) &&
+                   !panel.StatusTextForTest.Contains(mixedJsonSecret, StringComparison.OrdinalIgnoreCase) &&
+                   !panel.StatusTextForTest.Contains(panelFreeFormSentinel, StringComparison.OrdinalIgnoreCase) &&
+                   !panel.StatusTextForTest.Contains("%2b", StringComparison.OrdinalIgnoreCase) &&
+                   !panel.StatusTextForTest.Contains("\\u0026", StringComparison.OrdinalIgnoreCase),
+                $"429 status bar leaked encoded secret or free-form text: {panel.StatusTextForTest}");
+
+            // 2. Trigger 1 succeeding tile -> StatusTextForTest updates to recovery text ("已恢复")
+            Volatile.Write(ref failMode, 0);
+            overlay.ScheduleTileFetchForTest(cdseStream!.StreamKey, 10, 843, 388, cdseStream);
+            PumpUntil(
+                () => overlay.HasCachedTilePixels(cdseStream.StreamKey, 10, 843, 388) &&
+                      !overlay.HasActiveStreamDiagnostic &&
+                      panel.StatusTextForTest.Contains("已恢复", StringComparison.Ordinal),
+                $"Expected recovery status text after valid tile, got: '{panel.StatusTextForTest}'");
+
+            // 3a. Non-clobber on recovery: 3 failures -> user triggers newer status (invalid custom date search) -> succeeding tile MUST NOT overwrite newer status
+            TriggerThreeFailuresAndWaitForWarning(850, "Second-3-Failures");
+            panel.SelectTemporalPresetForTest(TemporalRangePreset.CustomRange);
+            panel.SetCustomDatesForTest(new DateTime(2025, 10, 1), new DateTime(2025, 5, 1));
+            _ = panel.ExecuteSearchAndSyncForTestAsync(PublicTestBbox, isAutoFollow: false, CancellationToken.None)
+                .WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+            string userDateErrStatus = panel.StatusTextForTest;
+            Assert(userDateErrStatus.Contains("不能晚于", StringComparison.Ordinal),
+                $"Expected newer user date-validation status, got: '{userDateErrStatus}'");
+
+            Volatile.Write(ref failMode, 0);
+            overlay.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, 853, 388, cdseStream);
+            PumpUntil(
+                () => overlay.HasCachedTilePixels(cdseStream.StreamKey, 10, 853, 388) && !overlay.HasActiveStreamDiagnostic,
+                "Tile recovery after user status did not complete.");
+            DrainPendingUiWork();
+            Assert(panel.StatusTextForTest == userDateErrStatus,
+                $"Recovery notification clobbered newer user status: expected '{userDateErrStatus}', got '{panel.StatusTextForTest}'");
+
+            // 3b. Non-clobber on toggle:
+            panel.SelectTemporalPresetForTest(TemporalRangePreset.Last1Year);
+            panel.SetStreamingSourceForTest(cdseStream);
+            TriggerThreeFailuresAndWaitForWarning(860, "Third-3-Failures");
+            panel.SetMainMapProjectionCheckedForTest(false);
+            DrainPendingUiWork();
+            Assert(panel.StatusTextForTest.Contains("已关闭主图底图投射", StringComparison.Ordinal),
+                $"Unchecking main-map projection must preserve toggle status message, got: '{panel.StatusTextForTest}'");
+            panel.SetMainMapProjectionCheckedForTest(true);
+            panel.SetStreamingSourceForTest(cdseStream);
+
+            // 3c. Regression (Codex R1 #3): Late failures after invalid custom-date search MUST NOT overwrite date validation error
+            var searchGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using (var started3Evt = new ManualResetEventSlim(false))
+            {
+                Volatile.Write(ref failMode, 1);
+                overlay.ClearFailedTiles();
+                DrainPendingUiWork();
+                Volatile.Write(ref lateProcessStartedCount, 0);
+                Volatile.Write(ref lateProcessExpectedStarts, 3);
+                lateProcessStarted = started3Evt;
+                Volatile.Write(ref lateProcessGate, searchGate);
+
+                overlay.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, 864, 388, cdseStream);
+                overlay.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, 865, 388, cdseStream);
+                overlay.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, 866, 388, cdseStream);
+                Assert(started3Evt.Wait(TimeSpan.FromSeconds(2)), "3 hung CDSE tile fetches did not start.");
+
+                panel.SelectTemporalPresetForTest(TemporalRangePreset.CustomRange);
+                panel.SetCustomDatesForTest(new DateTime(2025, 10, 1), new DateTime(2025, 5, 1));
+                Task invalidDateSearchTask = panel.ExecuteSearchAndRenderViaOperationSlotForTestAsync(PublicTestBbox, isAutoFollow: false);
+                PumpUntil(() => invalidDateSearchTask.IsCompleted, "Invalid-date search did not finish.");
+                invalidDateSearchTask.GetAwaiter().GetResult();
+                string invalidDateStatus = panel.StatusTextForTest;
+                Assert(invalidDateStatus.Contains("不能晚于", StringComparison.Ordinal),
+                    $"Expected invalid custom date error status, got: '{invalidDateStatus}'");
+
+                Volatile.Write(ref lateProcessGate, null);
+                lateProcessStarted = null;
+                searchGate.TrySetResult(true);
+                Thread.Sleep(60);
+                DrainPendingUiWork();
+                Assert(panel.StatusTextForTest == invalidDateStatus &&
+                       !panel.StatusTextForTest.StartsWith("⚠ CDSE 瓦片加载受阻", StringComparison.Ordinal),
+                    $"Late CDSE failures overwrote invalid custom date error: expected '{invalidDateStatus}', got '{panel.StatusTextForTest}'");
+            }
+
+            // 3d. Regression (Codex R1 #3): Hung CDSE failures released WHILE panel is actively searching/rendering MUST NOT overwrite "正在查询影像…" / in-flight status, and new stream re-arms alerts on completion
+            panel.SelectTemporalPresetForTest(TemporalRangePreset.Last1Year);
+            var hungFailRelease = new TaskCompletionSource<StreamingTileFetchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int hungFailStarted = 0;
+            var hungFailAllStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var hungFailStream = new StreamingTileSource(
+                StreamKey: "cdse:20250501:20251015:20.0:TrueColor:v-busy-check",
+                MinZoom: 9,
+                MaxZoom: 14,
+                UrlTemplate: null,
+                CustomTileResultFetcher: async (_, _, _, _) =>
+                {
+                    if (Interlocked.Increment(ref hungFailStarted) == 3)
+                    {
+                        hungFailAllStarted.TrySetResult(true);
+                    }
+
+                    return await hungFailRelease.Task;
+                });
+            panel.SetStreamingSourceForTest(hungFailStream);
+            overlay.ScheduleTileFetchForTest(hungFailStream.StreamKey, 10, 881, 388, hungFailStream);
+            overlay.ScheduleTileFetchForTest(hungFailStream.StreamKey, 10, 882, 388, hungFailStream);
+            overlay.ScheduleTileFetchForTest(hungFailStream.StreamKey, 10, 883, 388, hungFailStream);
+            hungFailAllStarted.Task.WaitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
+
+            var holdPreviewGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using (var previewHeldEvt = new ManualResetEventSlim(false))
+            {
+                Volatile.Write(ref lateProcessStartedCount, 0);
+                Volatile.Write(ref lateProcessExpectedStarts, 1);
+                lateProcessStarted = previewHeldEvt;
+                Volatile.Write(ref failMode, 0);
+                Volatile.Write(ref lateProcessGate, holdPreviewGate);
+
+                Task heldSearchTask = panel.ExecuteSearchAndRenderViaOperationSlotForTestAsync(PublicTestBbox, isAutoFollow: false);
+                PumpUntil(() => previewHeldEvt.IsSet, "Held preview render did not reach ProcessEndpoint.");
+                string statusWhileSearching = panel.StatusTextForTest;
+                Assert(statusWhileSearching.Contains("正在查询影像", StringComparison.Ordinal) ||
+                       statusWhileSearching.Contains("已选定", StringComparison.Ordinal),
+                    $"Expected in-flight search status while preview held, got: '{statusWhileSearching}'");
+
+                // Release the 3 hung CDSE tile failures while search/render is still in progress -> MUST NOT overwrite status!
+                hungFailRelease.TrySetResult(
+                    StreamingTileFetchResult.Failure(StreamingTileFailureCategory.AuthFailed, "鉴权失败（HTTP 401），请检查或重新保存 CDSE 密钥"));
+                Thread.Sleep(60);
+                DrainPendingUiWork();
+                Assert(panel.StatusTextForTest == statusWhileSearching &&
+                       !panel.StatusTextForTest.StartsWith("⚠ CDSE 瓦片加载受阻", StringComparison.Ordinal),
+                    $"Hung CDSE failures overwrote in-flight search status: expected '{statusWhileSearching}', got '{panel.StatusTextForTest}'");
+
+                Volatile.Write(ref lateProcessGate, null);
+                lateProcessStarted = null;
+                holdPreviewGate.TrySetResult(true);
+                PumpUntil(() => heldSearchTask.IsCompleted, "Held search+render did not complete after releasing gate.");
+                heldSearchTask.GetAwaiter().GetResult();
+                Assert(panel.StatusTextForTest.Contains("加载完成", StringComparison.Ordinal),
+                    $"Expected completed render status after releasing preview gate, got: '{panel.StatusTextForTest}'");
+            }
+
+            // Verify new active stream from completed search+render IS re-armed for future warnings
+            panel.SetStreamingSourceForTest(cdseStream);
+
+            // 4. Trigger 3 failures -> ClearFailedTiles() clears the diagnostic warning when no newer status replaced it
+            TriggerThreeFailuresAndWaitForWarning(870, "Fourth-3-Failures");
+            overlay.ClearFailedTiles();
+            DrainPendingUiWork();
+            Assert(string.IsNullOrEmpty(panel.StatusTextForTest),
+                $"ClearFailedTiles() should clear active diagnostic warning when not replaced, got: '{panel.StatusTextForTest}'");
+
+            // 5. Regression (Verifier #1): Source switch to Sentinel-2 clears _mainMapOverlay AND late/subsequent CDSE failures never clobber Sentinel-2 status
+            TriggerThreeFailuresAndWaitForWarning(875, "Pre-S2-Switch-Failures");
+            var gateTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using (var startedEvt = new ManualResetEventSlim(false))
+            {
+                lateProcessStarted = startedEvt;
+                Volatile.Write(ref lateProcessGate, gateTcs);
+                overlay.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, 879, 388, cdseStream);
+                Assert(startedEvt.Wait(TimeSpan.FromSeconds(2)), "In-flight CDSE tile before Sentinel-2 switch did not start.");
+
+                panel.SelectSourceForTest(ImagerySource.Sentinel2L2A);
+                DrainPendingUiWork();
+                string s2SwitchStatus = panel.StatusTextForTest;
+                Assert(panel.MainMapStreamKeyForTest is null &&
+                       !panel.HasMainMapRenderableContent &&
+                       s2SwitchStatus.Contains("Sentinel-2 L2A", StringComparison.Ordinal),
+                    $"Switching source to Sentinel-2 must clear _mainMapOverlay stream and show Sentinel-2 status, got stream='{panel.MainMapStreamKeyForTest}', status='{s2SwitchStatus}'");
+
+                Volatile.Write(ref lateProcessGate, null);
+                lateProcessStarted = null;
+                gateTcs.TrySetResult(true);
+                overlay.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, 885, 388, cdseStream);
+                overlay.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, 886, 388, cdseStream);
+                overlay.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, 887, 388, cdseStream);
+                Thread.Sleep(40);
+                DrainPendingUiWork();
+                Assert(panel.StatusTextForTest == s2SwitchStatus &&
+                       !panel.StatusTextForTest.StartsWith("⚠ CDSE", StringComparison.Ordinal),
+                    $"Late CDSE failure after switching to Sentinel-2 clobbered status: '{panel.StatusTextForTest}'");
+            }
+
+            // 6. Regression (Verifier #2 + Codex R1 #3): Temporal preset / year / custom-date switches dismiss warning AND disarm stale category escalations until a new stream takes effect
+            panel.SelectSourceForTest(ImagerySource.CopernicusCdse);
+            panel.SetStreamingSourceForTest(cdseStream);
+            Volatile.Write(ref failMode, 3); // timeout failures first
+            overlay.ClearFailedTiles();
+            DrainPendingUiWork();
+            overlay.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, 890, 388, cdseStream);
+            overlay.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, 891, 388, cdseStream);
+            overlay.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, 892, 388, cdseStream);
+            PumpUntil(
+                () => overlay.HasActiveStreamDiagnostic &&
+                      panel.StatusTextForTest.StartsWith("⚠ CDSE 瓦片加载受阻：", StringComparison.Ordinal),
+                $"Expected timeout warning before preset switch, got: '{panel.StatusTextForTest}'");
+
+            panel.SelectTemporalPresetForTest(TemporalRangePreset.YearGrowingSeason);
+            DrainPendingUiWork();
+            Assert(string.IsNullOrEmpty(panel.StatusTextForTest),
+                $"Switching temporal preset to YearGrowingSeason must dismiss active CDSE warning, got: '{panel.StatusTextForTest}'");
+
+            // Category escalation (Timeout -> AuthFailed) on the old stream after preset switch MUST NOT re-show warning!
+            Volatile.Write(ref failMode, 1);
+            overlay.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, 893, 388, cdseStream);
+            Thread.Sleep(50);
+            DrainPendingUiWork();
+            Assert(string.IsNullOrEmpty(panel.StatusTextForTest),
+                $"Stale category escalation after temporal preset switch must NOT re-show warning, got: '{panel.StatusTextForTest}'");
+
+            // Once a new stream takes effect, alerts work again; switching year dismisses & disarms
+            panel.SetStreamingSourceForTest(cdseStream);
+            TriggerThreeFailuresAndWaitForWarning(895, "Year-Switch-Dismiss");
+            panel.SelectYearForTest(2024);
+            DrainPendingUiWork();
+            Assert(string.IsNullOrEmpty(panel.StatusTextForTest),
+                $"Switching year dropdown to 2024 must dismiss active CDSE warning, got: '{panel.StatusTextForTest}'");
+
+            panel.SelectTemporalPresetForTest(TemporalRangePreset.CustomRange);
+            panel.SetStreamingSourceForTest(cdseStream);
+            TriggerThreeFailuresAndWaitForWarning(900, "Custom-Date-Dismiss");
+            panel.SetCustomDatesForTest(new DateTime(2025, 6, 1), new DateTime(2025, 7, 1));
+            DrainPendingUiWork();
+            Assert(string.IsNullOrEmpty(panel.StatusTextForTest),
+                $"Changing custom dates must dismiss active CDSE warning, got: '{panel.StatusTextForTest}'");
+
+            // 7. ClearCdseCredentialsForTest() clears private file, overlay stream/cooldown/diagnostic, and updates status cleanly
+            panel.SetStreamingSourceForTest(cdseStream);
+            TriggerThreeFailuresAndWaitForWarning(905, "Pre-Clear-Creds");
+            panel.ClearCdseCredentialsForTest();
+            DrainPendingUiWork();
+            Assert(!File.Exists(credFile) &&
+                   panel.MainMapStreamKeyForTest is null &&
+                   !overlay.HasActiveStreamDiagnostic &&
+                   overlay.FailedTileCooldownCount == 0 &&
+                   panel.StatusTextForTest.Contains("已清除", StringComparison.Ordinal),
+                $"ClearCdseCredentialsForTest did not clean state: stream='{panel.MainMapStreamKeyForTest}', status='{panel.StatusTextForTest}'");
+
+            // Restore private credentials for remaining checks
+            CdseCredentialStore.SavePrivateFile(credFile, new CdseCredentials("sh-panel-client", secret));
+            panel.SelectSourceForTest(ImagerySource.CopernicusCloudless);
+            panel.SelectSourceForTest(ImagerySource.CopernicusCdse);
+            cdseStream = service.ResolveStreamingTileSourceAsync(
+                cdseScene, PublicTestBbox, RenderPreset.TrueColor, CancellationToken.None)
+                .WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+            Assert(cdseStream is { IsValid: true }, "Re-resolved CDSE stream after restoring credentials should be valid.");
+            panel.SetStreamingSourceForTest(cdseStream);
+
+            // 7b. Regression (Codex R2 #2): Queued 429 notification followed by ClearFailedTiles() BEFORE draining UI queue MUST NOT re-light stale warning; out-of-order Failure->Recovered->Failure2 keeps Failure2
+            panel.SelectSourceForTest(ImagerySource.CopernicusCdse);
+            panel.SetStreamingSourceForTest(cdseStream);
+            Volatile.Write(ref failMode, 2); // 429
+            overlay.ClearFailedTiles();
+            DrainPendingUiWork();
+            string statusBeforeQueued429 = panel.StatusTextForTest;
+            Assert(!statusBeforeQueued429.StartsWith("⚠ CDSE", StringComparison.Ordinal),
+                $"Expected non-warning status before queued-429 clear test, got: '{statusBeforeQueued429}'");
+
+            overlay.ScheduleTileFetchForTest(cdseStream!.StreamKey, 10, 931, 388, cdseStream);
+            overlay.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, 932, 388, cdseStream);
+            overlay.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, 933, 388, cdseStream);
+            // Wait for background thread to activate diagnostic and enqueue the 429 UI callback WITHOUT draining uiQueue
+            var swWaitQueued = Stopwatch.StartNew();
+            while (swWaitQueued.ElapsedMilliseconds < 2500 && !overlay.HasActiveStreamDiagnostic)
+            {
+                Thread.Sleep(10);
+            }
+            Assert(overlay.HasActiveStreamDiagnostic, "Queued 429 diagnostic did not activate.");
+            Thread.Sleep(25); // allow RunOnUi enqueue
+
+            // UI thread calls ClearFailedTiles() BEFORE running queued UI jobs!
+            overlay.ClearFailedTiles();
+            DrainPendingUiWork();
+            Assert(panel.StatusTextForTest == statusBeforeQueued429 &&
+                   !panel.StatusTextForTest.Contains("429", StringComparison.Ordinal),
+                $"Queued 429 re-lit warning after ClearFailedTiles(): '{panel.StatusTextForTest}'");
+
+            // Out-of-order queue check: Failure1 (429) shown -> Recovered enqueued -> new Failure2 (401) enqueued -> drain must display 401 (never "已恢复")
+            Volatile.Write(ref failMode, 2);
+            overlay.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, 934, 388, cdseStream);
+            overlay.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, 935, 388, cdseStream);
+            overlay.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, 936, 388, cdseStream);
+            PumpUntil(() => panel.StatusTextForTest.Contains("429", StringComparison.Ordinal),
+                $"Expected 429 warning before out-of-order test, got: '{panel.StatusTextForTest}'");
+
+            // Now trigger 1 recovery followed immediately by 3x 401 failures WITHOUT draining uiQueue in between
+            Volatile.Write(ref failMode, 0);
+            overlay.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, 937, 388, cdseStream);
+            var swWaitRec = Stopwatch.StartNew();
+            while (swWaitRec.ElapsedMilliseconds < 2500 && overlay.HasActiveStreamDiagnostic)
+            {
+                Thread.Sleep(10);
+            }
+            Assert(!overlay.HasActiveStreamDiagnostic, "Expected recovery before new 401 burst.");
+
+            Volatile.Write(ref failMode, 1); // 401
+            overlay.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, 938, 388, cdseStream);
+            overlay.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, 939, 388, cdseStream);
+            overlay.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, 940, 388, cdseStream);
+            var swWait401 = Stopwatch.StartNew();
+            while (swWait401.ElapsedMilliseconds < 2500 && !overlay.HasActiveStreamDiagnostic)
+            {
+                Thread.Sleep(10);
+            }
+            Assert(overlay.HasActiveStreamDiagnostic, "Expected new 401 failure to activate.");
+            Thread.Sleep(25);
+            DrainPendingUiWork();
+            Assert(panel.StatusTextForTest.Contains("401", StringComparison.Ordinal) &&
+                   !panel.StatusTextForTest.Contains("已恢复", StringComparison.Ordinal),
+                $"Out-of-order Recovered->Failure2 should show 401 warning, got: '{panel.StatusTextForTest}'");
+
+            // 7c. Regression (Codex R2 #3): 3x 429 failures during preview load MUST be surfaced when preview completes (even if 4th 429 is throttled), while recovered-before-preview-complete stays "加载完成"
+            {
+                int previewTileMode = 2; // 2 = 429 for 3857 tiles, 0 = 200 PNG for 3857 tiles
+                TaskCompletionSource<bool>? previewOnlyGate = null;
+                ManualResetEventSlim? previewOnlyStarted = null;
+                using var previewRaceHttp = new HttpClient(new StubHttpMessageHandler(async (req, ct) =>
+                {
+                    string url = req.RequestUri!.AbsoluteUri;
+                    if (url == CopernicusCdseClient.TokenEndpoint)
+                    {
+                        return new HttpResponseMessage(HttpStatusCode.OK)
+                        {
+                            Content = new StringContent($"{{\"access_token\":\"{token}\",\"expires_in\":600}}", Encoding.UTF8, "application/json"),
+                        };
+                    }
+
+                    if (url == CopernicusCdseClient.ProcessEndpoint)
+                    {
+                        string reqBody = await req.Content!.ReadAsStringAsync(ct).ConfigureAwait(false);
+                        bool isPreviewReq = reqBody.Contains("EPSG/0/4326", StringComparison.Ordinal);
+                        if (isPreviewReq)
+                        {
+                            TaskCompletionSource<bool>? gate = Volatile.Read(ref previewOnlyGate);
+                            if (gate is not null)
+                            {
+                                previewOnlyStarted?.Set();
+                                await gate.Task.WaitAsync(ct).ConfigureAwait(false);
+                            }
+
+                            return new HttpResponseMessage(HttpStatusCode.OK)
+                            {
+                                Content = new ByteArrayContent(validPng),
+                            };
+                        }
+
+                        if (Volatile.Read(ref previewTileMode) == 2)
+                        {
+                            return new HttpResponseMessage(HttpStatusCode.TooManyRequests)
+                            {
+                                Content = new StringContent($"{panelFreeFormSentinel} tile 429 {urlEscapedLowerSecret}", Encoding.UTF8, "text/plain"),
+                            };
+                        }
+
+                        return new HttpResponseMessage(HttpStatusCode.OK)
+                        {
+                            Content = new ByteArrayContent(validPng),
+                        };
+                    }
+
+                    return new HttpResponseMessage(HttpStatusCode.NotFound);
+                }));
+
+                using var previewRaceSvc = new ImageryService(previewRaceHttp);
+                using var previewRacePanel = new ImageryPanelControl(mapCtx, previewRaceSvc, inlineUiDispatchForTest: true);
+                previewRacePanel.SelectSourceForTest(ImagerySource.CopernicusCdse);
+                MainMapBasemapOverlay prOverlay = previewRacePanel.MainMapOverlayForTest;
+
+                // Subcase A: 3 tiles fail with 429 while preview is loading, then preview succeeds, then 4th tile fails with 429 (throttled)
+                var gateA = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                using (var startedA = new ManualResetEventSlim(false))
+                {
+                    Volatile.Write(ref previewTileMode, 2);
+                    previewOnlyStarted = startedA;
+                    Volatile.Write(ref previewOnlyGate, gateA);
+
+                    Task searchRenderTaskA = previewRacePanel.ExecuteSearchAndRenderViaOperationSlotForTestAsync(PublicTestBbox, isAutoFollow: false);
+                    PumpUntil(() => startedA.IsSet, "Preview request A did not reach ProcessEndpoint.");
+
+                    string activeKeyA = previewRacePanel.MainMapStreamKeyForTest!;
+                    Assert(!string.IsNullOrWhiteSpace(activeKeyA), "Expected active CDSE stream applied before preview completed.");
+                    ImageryScene prScene = CopernicusCdseClient.CreateVirtualScene(new DateOnly(2025, 5, 1), new DateOnly(2025, 10, 15), 20.0);
+                    StreamingTileSource? resolvedStreamA = previewRaceSvc.ResolveStreamingTileSourceAsync(
+                        prScene, PublicTestBbox, RenderPreset.TrueColor, CancellationToken.None)
+                        .WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+                    Assert(resolvedStreamA is not null, "Expected resolved CDSE stream for preview race test.");
+                    // Schedule 3 tiles using the panel's active stream key (real CDSE fetcher via resolvedStreamA)
+                    var activeStreamA = resolvedStreamA! with { StreamKey = activeKeyA };
+                    prOverlay.ScheduleTileFetchForTest(activeKeyA, 10, 941, 388, activeStreamA);
+                    prOverlay.ScheduleTileFetchForTest(activeKeyA, 10, 942, 388, activeStreamA);
+                    prOverlay.ScheduleTileFetchForTest(activeKeyA, 10, 943, 388, activeStreamA);
+                    PumpUntil(
+                        () => prOverlay.ConsecutiveStreamFailureCount == 3 && prOverlay.HasActiveStreamDiagnostic,
+                        $"Expected 3x 429 failures during preview load, got count={prOverlay.ConsecutiveStreamFailureCount}.");
+                    // While preview is still loading, status MUST NOT be overwritten by CDSE warning!
+                    Assert(!previewRacePanel.StatusTextForTest.StartsWith("⚠ CDSE 瓦片加载受阻", StringComparison.Ordinal),
+                        $"Preview in-flight status was overwritten prematurely: '{previewRacePanel.StatusTextForTest}'");
+
+                    // Release preview -> preview finishes -> MUST surface active 429 warning immediately!
+                    Volatile.Write(ref previewOnlyGate, null);
+                    previewOnlyStarted = null;
+                    gateA.TrySetResult(true);
+                    PumpUntil(() => searchRenderTaskA.IsCompleted, "Search+render A did not complete.");
+                    searchRenderTaskA.GetAwaiter().GetResult();
+                    DrainPendingUiWork();
+                    Assert(previewRacePanel.StatusTextForTest.StartsWith("⚠ CDSE 瓦片加载受阻：", StringComparison.Ordinal) &&
+                           previewRacePanel.StatusTextForTest.Contains("429", StringComparison.Ordinal),
+                        $"Preview completion dropped active 429 warning: '{previewRacePanel.StatusTextForTest}'");
+
+                    // 4th 429 tile (within 10s throttle window) keeps warning visible and count == 4
+                    prOverlay.ScheduleTileFetchForTest(activeKeyA, 10, 944, 388, activeStreamA);
+                    PumpUntil(() => prOverlay.ConsecutiveStreamFailureCount == 4, "4th 429 tile did not increment count.");
+                    Assert(previewRacePanel.StatusTextForTest.StartsWith("⚠ CDSE 瓦片加载受阻：", StringComparison.Ordinal) &&
+                           previewRacePanel.StatusTextForTest.Contains("429", StringComparison.Ordinal),
+                        $"4th throttled 429 tile should keep 429 warning visible: '{previewRacePanel.StatusTextForTest}'");
+                }
+
+                // Subcase B (negative control): 3 tiles fail 429 during preview, then 4th tile SUCCEEDS before preview completes -> status stays "加载完成"
+                var gateB = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                using (var startedB = new ManualResetEventSlim(false))
+                {
+                    Volatile.Write(ref previewTileMode, 2);
+                    previewOnlyStarted = startedB;
+                    Volatile.Write(ref previewOnlyGate, gateB);
+
+                    Task searchRenderTaskB = previewRacePanel.ExecuteSearchAndRenderViaOperationSlotForTestAsync(PublicTestBbox, isAutoFollow: false);
+                    PumpUntil(() => startedB.IsSet, "Preview request B did not reach ProcessEndpoint.");
+
+                    string activeKeyB = previewRacePanel.MainMapStreamKeyForTest!;
+                    ImageryScene prSceneB = CopernicusCdseClient.CreateVirtualScene(new DateOnly(2025, 5, 1), new DateOnly(2025, 10, 15), 20.0);
+                    StreamingTileSource? resolvedStreamB = previewRaceSvc.ResolveStreamingTileSourceAsync(
+                        prSceneB, PublicTestBbox, RenderPreset.TrueColor, CancellationToken.None)
+                        .WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+                    var activeStreamB = resolvedStreamB! with { StreamKey = activeKeyB };
+                    prOverlay.ScheduleTileFetchForTest(activeKeyB, 10, 951, 388, activeStreamB);
+                    prOverlay.ScheduleTileFetchForTest(activeKeyB, 10, 952, 388, activeStreamB);
+                    prOverlay.ScheduleTileFetchForTest(activeKeyB, 10, 953, 388, activeStreamB);
+                    PumpUntil(() => prOverlay.HasActiveStreamDiagnostic, "3x 429 during preview B did not activate.");
+
+                    // Recover BEFORE preview completes
+                    Volatile.Write(ref previewTileMode, 0);
+                    prOverlay.ScheduleTileFetchForTest(activeKeyB, 10, 954, 388, activeStreamB);
+                    PumpUntil(() => !prOverlay.HasActiveStreamDiagnostic && prOverlay.TryGetActiveStreamingDiagnostic() is null,
+                        "Tile recovery before preview B completion did not clear active diagnostic.");
+
+                    Volatile.Write(ref previewOnlyGate, null);
+                    previewOnlyStarted = null;
+                    gateB.TrySetResult(true);
+                    PumpUntil(() => searchRenderTaskB.IsCompleted, "Search+render B did not complete.");
+                    searchRenderTaskB.GetAwaiter().GetResult();
+                    DrainPendingUiWork();
+                    Assert(previewRacePanel.StatusTextForTest.Contains("加载完成", StringComparison.Ordinal) &&
+                           !previewRacePanel.StatusTextForTest.StartsWith("⚠ CDSE", StringComparison.Ordinal),
+                        $"Recovered stream before preview completion must stay on '加载完成', got: '{previewRacePanel.StatusTextForTest}'");
+                }
+
+                // Subcase C (Regression Codex R3 #2): Switching render preset while preview is hung + 3x 429 MUST invalidate stale preview (neither resurface old 429 nor commit stale preview)
+                var gateC = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                using (var startedC = new ManualResetEventSlim(false))
+                {
+                    previewRacePanel.SelectPresetForTest(RenderPreset.TrueColor);
+                    DrainPendingUiWork();
+                    Volatile.Write(ref previewTileMode, 2);
+                    previewOnlyStarted = startedC;
+                    Volatile.Write(ref previewOnlyGate, gateC);
+
+                    Task searchRenderTaskC = previewRacePanel.ExecuteSearchAndRenderViaOperationSlotForTestAsync(PublicTestBbox, isAutoFollow: false);
+                    PumpUntil(() => startedC.IsSet, "Preview request C did not reach ProcessEndpoint.");
+
+                    string activeKeyC = previewRacePanel.MainMapStreamKeyForTest!;
+                    ImageryScene prSceneC = CopernicusCdseClient.CreateVirtualScene(new DateOnly(2025, 5, 1), new DateOnly(2025, 10, 15), 20.0);
+                    StreamingTileSource? resolvedStreamC = previewRaceSvc.ResolveStreamingTileSourceAsync(
+                        prSceneC, PublicTestBbox, RenderPreset.TrueColor, CancellationToken.None)
+                        .WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+                    var activeStreamC = resolvedStreamC! with { StreamKey = activeKeyC };
+                    prOverlay.ScheduleTileFetchForTest(activeKeyC, 10, 961, 388, activeStreamC);
+                    prOverlay.ScheduleTileFetchForTest(activeKeyC, 10, 962, 388, activeStreamC);
+                    prOverlay.ScheduleTileFetchForTest(activeKeyC, 10, 963, 388, activeStreamC);
+                    PumpUntil(() => prOverlay.HasActiveStreamDiagnostic && prOverlay.ConsecutiveStreamFailureCount == 3,
+                        "3x 429 during preview C did not activate.");
+
+                    // Switch render preset BEFORE preview returns and BEFORE debounce fires
+                    previewRacePanel.SelectPresetForTest(RenderPreset.FalseColor);
+                    DrainPendingUiWork();
+                    string statusAfterPresetSwitch = previewRacePanel.StatusTextForTest;
+
+                    // Release old hung preview PNG -> MUST NOT resurface old 429 or overwrite status with stale TrueColor completion
+                    Volatile.Write(ref previewOnlyGate, null);
+                    previewOnlyStarted = null;
+                    gateC.TrySetResult(true);
+                    PumpUntil(() => searchRenderTaskC.IsCompleted, "Stale preview C did not finish.");
+                    searchRenderTaskC.GetAwaiter().GetResult();
+                    DrainPendingUiWork();
+                    Assert(!previewRacePanel.StatusTextForTest.StartsWith("⚠ CDSE 瓦片加载受阻", StringComparison.Ordinal) &&
+                           !previewRacePanel.StatusTextForTest.Contains("TrueColor", StringComparison.Ordinal) &&
+                           previewRacePanel.StatusTextForTest == statusAfterPresetSwitch,
+                        $"Stale preview after render-preset switch resurfaced 429 or committed stale status: '{previewRacePanel.StatusTextForTest}'");
+                }
+
+                // Subcase D (Regression Codex R3 #3): Clearing CDSE credentials while CDSE preview is hung + 3x 429 MUST cancel/reject stale preview and preserve credential-cleared confirmation
+                // Also test with a non-canceling HTTP wait to prove commit-time guard rejects stale response even if HTTP handler ignores CancellationToken!
+                {
+                    var gateD = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    using var startedD = new ManualResetEventSlim(false);
+                    using var ignoreCancelHttp = new HttpClient(new StubHttpMessageHandler(async (req, _) =>
+                    {
+                        string url = req.RequestUri!.AbsoluteUri;
+                        if (url == CopernicusCdseClient.TokenEndpoint)
+                        {
+                            return new HttpResponseMessage(HttpStatusCode.OK)
+                            {
+                                Content = new StringContent($"{{\"access_token\":\"{token}\",\"expires_in\":600}}", Encoding.UTF8, "application/json"),
+                            };
+                        }
+
+                        if (url == CopernicusCdseClient.ProcessEndpoint)
+                        {
+                            string reqBody = await req.Content!.ReadAsStringAsync(CancellationToken.None).ConfigureAwait(false);
+                            if (reqBody.Contains("EPSG/0/4326", StringComparison.Ordinal))
+                            {
+                                startedD.Set();
+                                await gateD.Task.ConfigureAwait(false); // intentionally ignores CancellationToken
+                                return new HttpResponseMessage(HttpStatusCode.OK)
+                                {
+                                    Content = new ByteArrayContent(validPng),
+                                };
+                            }
+
+                            return new HttpResponseMessage(HttpStatusCode.TooManyRequests)
+                            {
+                                Content = new StringContent("429", Encoding.UTF8, "text/plain"),
+                            };
+                        }
+
+                        return new HttpResponseMessage(HttpStatusCode.NotFound);
+                    }));
+
+                    CdseCredentialStore.SavePrivateFile(credFile, new CdseCredentials("sh-panel-client", secret));
+                    using var clearCredSvc = new ImageryService(ignoreCancelHttp);
+                    using var clearCredPanel = new ImageryPanelControl(mapCtx, clearCredSvc, inlineUiDispatchForTest: true);
+                    clearCredPanel.SelectSourceForTest(ImagerySource.CopernicusCdse);
+                    MainMapBasemapOverlay ccOverlay = clearCredPanel.MainMapOverlayForTest;
+
+                    Task searchRenderTaskD = clearCredPanel.ExecuteSearchAndRenderViaOperationSlotForTestAsync(PublicTestBbox, isAutoFollow: false);
+                    PumpUntil(() => startedD.IsSet, "Preview request D did not reach ProcessEndpoint.");
+
+                    string activeKeyD = clearCredPanel.MainMapStreamKeyForTest!;
+                    ImageryScene prSceneD = CopernicusCdseClient.CreateVirtualScene(new DateOnly(2025, 5, 1), new DateOnly(2025, 10, 15), 20.0);
+                    StreamingTileSource? resolvedStreamD = clearCredSvc.ResolveStreamingTileSourceAsync(
+                        prSceneD, PublicTestBbox, RenderPreset.TrueColor, CancellationToken.None)
+                        .WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+                    var activeStreamD = resolvedStreamD! with { StreamKey = activeKeyD };
+                    ccOverlay.ScheduleTileFetchForTest(activeKeyD, 10, 971, 388, activeStreamD);
+                    ccOverlay.ScheduleTileFetchForTest(activeKeyD, 10, 972, 388, activeStreamD);
+                    ccOverlay.ScheduleTileFetchForTest(activeKeyD, 10, 973, 388, activeStreamD);
+                    PumpUntil(() => ccOverlay.HasActiveStreamDiagnostic && ccOverlay.ConsecutiveStreamFailureCount == 3,
+                        "3x 429 during preview D did not activate.");
+
+                    // Clear CDSE credentials while preview is hung
+                    clearCredPanel.ClearCdseCredentialsForTest();
+                    DrainPendingUiWork();
+                    Assert(!File.Exists(credFile) &&
+                           !clearCredSvc.GetCdseCredentials().IsConfigured &&
+                           clearCredPanel.MainMapStreamKeyForTest is null &&
+                           clearCredPanel.StatusTextForTest == "已清除本地保存的哥白尼 CDSE 凭据。",
+                        $"ClearCdseCredentialsForTest during hung preview failed: '{clearCredPanel.StatusTextForTest}'");
+
+                    // Release non-canceling stale CDSE preview -> MUST NOT overwrite cleared confirmation or re-arm alerts!
+                    gateD.TrySetResult(true);
+                    PumpUntil(() => searchRenderTaskD.IsCompleted, "Stale preview D did not finish.");
+                    searchRenderTaskD.GetAwaiter().GetResult();
+                    DrainPendingUiWork();
+                    Assert(clearCredPanel.StatusTextForTest == "已清除本地保存的哥白尼 CDSE 凭据。" &&
+                           clearCredPanel.MainMapStreamKeyForTest is null,
+                        $"Stale CDSE preview overwrote credential-cleared confirmation: '{clearCredPanel.StatusTextForTest}'");
+
+                    // Restore credentials for subsequent tests
+                    CdseCredentialStore.SavePrivateFile(credFile, new CdseCredentials("sh-panel-client", secret));
+                }
+            }
+
+            // 7d. Regression (Codex R3 #1): Displayed 429 -> 4th tile succeeds (Recovered queued, NOT drained yet) -> direct ClearFailedTiles / SetEnabled(false) / A->B->A -> drain MUST reclaim stale 429!
+            {
+                panel.SelectSourceForTest(ImagerySource.CopernicusCdse);
+                panel.SetStreamingSourceForTest(cdseStream);
+                var altStream = cdseStream! with { StreamKey = "cdse:20250501:20251015:20.0:SWIR:alt-aba" };
+
+                foreach (string resetMode in new[] { "recover-clear", "recover-off", "recover-aba" })
+                {
+                    int xBase = resetMode switch { "recover-clear" => 980, "recover-off" => 985, _ => 990 };
+                    overlay.SetEnabled(true);
+                    panel.SetStreamingSourceForTest(cdseStream);
+                    Volatile.Write(ref failMode, 2); // 429
+                    overlay.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, xBase, 388, cdseStream);
+                    overlay.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, xBase + 1, 388, cdseStream);
+                    overlay.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, xBase + 2, 388, cdseStream);
+                    PumpUntil(
+                        () => overlay.HasActiveStreamDiagnostic &&
+                              panel.StatusTextForTest.StartsWith("⚠ CDSE 瓦片加载受阻：", StringComparison.Ordinal) &&
+                              panel.StatusTextForTest.Contains("429", StringComparison.Ordinal),
+                        $"[{resetMode}] Expected displayed 429 warning.");
+
+                    // 4th tile succeeds -> overlay marks !HasActiveStreamDiagnostic and enqueues Recovered WITHOUT draining uiQueue
+                    Volatile.Write(ref failMode, 0);
+                    overlay.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, xBase + 3, 388, cdseStream);
+                    var swRecQ = Stopwatch.StartNew();
+                    while (swRecQ.ElapsedMilliseconds < 2500 && overlay.HasActiveStreamDiagnostic)
+                    {
+                        Thread.Sleep(10);
+                    }
+                    Assert(!overlay.HasActiveStreamDiagnostic, $"[{resetMode}] 4th tile recovery did not clear overlay active flag.");
+                    Thread.Sleep(25); // allow Recovered to enqueue onto uiQueue
+
+                    // Reset directly on overlay BEFORE draining queued Recovered
+                    if (resetMode == "recover-clear")
+                    {
+                        overlay.ClearFailedTiles();
+                    }
+                    else if (resetMode == "recover-off")
+                    {
+                        overlay.SetEnabled(false);
+                    }
+                    else
+                    {
+                        overlay.SetStreamingTileSource(altStream);
+                        overlay.SetStreamingTileSource(cdseStream);
+                    }
+
+                    DrainPendingUiWork();
+                    Assert(string.IsNullOrEmpty(panel.StatusTextForTest) &&
+                           !panel.StatusTextForTest.Contains("429", StringComparison.Ordinal),
+                        $"[{resetMode}] Stale 429 warning remained after queued Recovered + reset: '{panel.StatusTextForTest}'");
+
+                    // 5th tile succeeds -> still clean
+                    if (resetMode == "recover-clear")
+                    {
+                        overlay.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, xBase + 4, 388, cdseStream);
+                        PumpUntil(() => overlay.HasCachedTilePixels(cdseStream.StreamKey, 10, xBase + 4, 388),
+                            $"[{resetMode}] 5th tile success did not cache.");
+                        DrainPendingUiWork();
+                        Assert(string.IsNullOrEmpty(panel.StatusTextForTest),
+                            $"[{resetMode}] 5th tile success left stale status: '{panel.StatusTextForTest}'");
+                    }
+                }
+
+                // Control: if Recovered IS drained first ("CDSE 主图瓦片加载已恢复。"), subsequent ClearFailedTiles() preserves recovery message!
+                overlay.SetEnabled(true);
+                panel.SetStreamingSourceForTest(cdseStream);
+                Volatile.Write(ref failMode, 2);
+                overlay.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, 995, 388, cdseStream);
+                overlay.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, 996, 388, cdseStream);
+                overlay.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, 997, 388, cdseStream);
+                PumpUntil(() => panel.StatusTextForTest.Contains("429", StringComparison.Ordinal), "Control expected 429.");
+                Volatile.Write(ref failMode, 0);
+                overlay.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, 998, 388, cdseStream);
+                PumpUntil(() => panel.StatusTextForTest.Contains("已恢复", StringComparison.Ordinal), "Control expected recovery status.");
+                overlay.ClearFailedTiles();
+                DrainPendingUiWork();
+                Assert(panel.StatusTextForTest.Contains("已恢复", StringComparison.Ordinal),
+                    $"ClearFailedTiles() after drained Recovered must preserve recovery status, got: '{panel.StatusTextForTest}'");
+            }
+
+            // 8. Dispose() cleanly unsubscribes so no further updates occur
+            TriggerThreeFailuresAndWaitForWarning(910, "Pre-Dispose-Failures");
+            string statusAtDispose = panel.StatusTextForTest;
+            panel.Dispose();
+            panel.Dispose(); // idempotent
+            overlay.ClearFailedTiles();
+            Volatile.Write(ref failMode, 0);
+            overlay.ScheduleTileFetchForTest(cdseStream!.StreamKey, 10, 915, 388, cdseStream);
+            Thread.Sleep(40);
+            DrainPendingUiWork();
+            Assert(panel.StatusTextForTest == statusAtDispose,
+                $"Disposed panel must not receive further status updates (expected '{statusAtDispose}', got '{panel.StatusTextForTest}').");
+
+            // 9. Regression (Verifier #3): Headless StatusTextForTest with SynchronizationContext.Current == null pumps Dispatcher.UIThread.RunJobs() cleanly
+            SynchronizationContext.SetSynchronizationContext(null);
+            using var barePanel = new ImageryPanelControl(mapCtx, service, inlineUiDispatchForTest: true);
+            barePanel.SelectSourceForTest(ImagerySource.CopernicusCdse);
+            barePanel.SetStreamingSourceForTest(cdseStream);
+            Volatile.Write(ref failMode, 1);
+            barePanel.MainMapOverlayForTest.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, 920, 388, cdseStream);
+            barePanel.MainMapOverlayForTest.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, 921, 388, cdseStream);
+            barePanel.MainMapOverlayForTest.ScheduleTileFetchForTest(cdseStream.StreamKey, 10, 922, 388, cdseStream);
+            var swBare = Stopwatch.StartNew();
+            while (swBare.ElapsedMilliseconds < 2500 &&
+                   !barePanel.StatusTextForTest.StartsWith("⚠ CDSE 瓦片加载受阻：", StringComparison.Ordinal))
+            {
+                Thread.Sleep(10);
+            }
+            Assert(barePanel.StatusTextForTest.StartsWith("⚠ CDSE 瓦片加载受阻：", StringComparison.Ordinal),
+                $"Headless StatusTextForTest with null SynchronizationContext failed to display warning, got: '{barePanel.StatusTextForTest}'");
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(prevSyncCtx);
+            CdseCredentialStore.ClearPrivateFile(credFile);
         }
     }
 

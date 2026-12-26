@@ -12,18 +12,68 @@ public enum ImagerySource
     CopernicusCdse,
 }
 
+public enum StreamingTileFailureCategory
+{
+    None = 0,
+    AuthFailed,
+    RateLimited,
+    ServerError,
+    TimeoutOrNetwork,
+    InvalidResponse,
+    Other,
+}
+
+public readonly record struct StreamingTileFetchResult(
+    byte[]? Bytes,
+    StreamingTileFailureCategory FailureCategory = StreamingTileFailureCategory.None,
+    string? DiagnosticMessage = null)
+{
+    public bool IsSuccess =>
+        Bytes is { Length: >= 8 } && FailureCategory == StreamingTileFailureCategory.None;
+
+    public static StreamingTileFetchResult Success(byte[] bytes) =>
+        new(bytes, StreamingTileFailureCategory.None, null);
+
+    public static StreamingTileFetchResult Failure(
+        StreamingTileFailureCategory category,
+        string? diagnosticMessage = null) =>
+        new(null, category, diagnosticMessage);
+}
+
+public enum StreamingDiagnosticKind
+{
+    Failure = 0,
+    Recovered,
+    Cleared,
+}
+
+public sealed record StreamingDiagnosticNotification(
+    string StreamKey,
+    StreamingDiagnosticKind Kind,
+    StreamingTileFailureCategory FailureCategory,
+    string? Message,
+    int ConsecutiveFailures,
+    long StreamGeneration = 0,
+    long Sequence = 0)
+{
+    public bool IsRecovered => Kind != StreamingDiagnosticKind.Failure;
+}
+
 public sealed record StreamingTileSource(
     string StreamKey,
     int MinZoom,
     int MaxZoom,
     string? UrlTemplate = null,
-    Func<int, int, int, CancellationToken, Task<byte[]?>>? CustomTileFetcher = null)
+    Func<int, int, int, CancellationToken, Task<byte[]?>>? CustomTileFetcher = null,
+    Func<int, int, int, CancellationToken, Task<StreamingTileFetchResult>>? CustomTileResultFetcher = null)
 {
     public bool IsValid =>
         !string.IsNullOrWhiteSpace(StreamKey) &&
         MinZoom >= 1 &&
         MaxZoom >= MinZoom &&
-        (!string.IsNullOrWhiteSpace(UrlTemplate) || CustomTileFetcher is not null);
+        (!string.IsNullOrWhiteSpace(UrlTemplate) ||
+         CustomTileFetcher is not null ||
+         CustomTileResultFetcher is not null);
 }
 
 public static class ImageryDatePolicy

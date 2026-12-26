@@ -27,7 +27,7 @@ public static partial class RoiResolver
     private const int ShapefileVersion = 1000;
     private const int ShapefileHeaderBytes = 100;
     private const int MaxSelectionGeometryIds = 1000;
-    private const int MaxProbeTableId = 16;
+    internal const int MaxProbeTableId = 256;
 
     private static readonly ConcurrentDictionary<string, int> TableIdCache = new(StringComparer.OrdinalIgnoreCase);
 
@@ -566,24 +566,69 @@ public static partial class RoiResolver
     private static bool TryParseRawExtentJson(JsonElement el, out (double MinX, double MinY, double MaxX, double MaxY) extent)
     {
         extent = default;
-        if (el.ValueKind == JsonValueKind.Array && el.GetArrayLength() >= 4)
+        if (el.ValueKind == JsonValueKind.Array)
         {
-            if (el[0].TryGetDouble(out double a) && el[1].TryGetDouble(out double b) &&
-                el[2].TryGetDouble(out double c) && el[3].TryGetDouble(out double d) &&
-                double.IsFinite(a) && double.IsFinite(b) && double.IsFinite(c) && double.IsFinite(d) &&
-                c > a && d > b)
+            int len = el.GetArrayLength();
+            if (len == 6)
             {
-                extent = (a, b, c, d);
+                if (TryGetFiniteDouble(el[0], out double a) && TryGetFiniteDouble(el[1], out double b) &&
+                    TryGetFiniteDouble(el[3], out double c) && TryGetFiniteDouble(el[4], out double d) &&
+                    c > a && d > b)
+                {
+                    extent = (a, b, c, d);
+                    return true;
+                }
+            }
+            else if (len == 4)
+            {
+                if (TryGetFiniteDouble(el[0], out double a) && TryGetFiniteDouble(el[1], out double b) &&
+                    TryGetFiniteDouble(el[2], out double c) && TryGetFiniteDouble(el[3], out double d) &&
+                    c > a && d > b)
+                {
+                    extent = (a, b, c, d);
+                    return true;
+                }
+            }
+        }
+        else if (el.ValueKind == JsonValueKind.Object)
+        {
+            if (TryReadExtentElement(el, out var objExtent) &&
+                objExtent.MaxX > objExtent.MinX && objExtent.MaxY > objExtent.MinY)
+            {
+                extent = objExtent;
                 return true;
             }
         }
         else if (el.ValueKind == JsonValueKind.String)
         {
-            var parsed = ParseManualBbox(el.GetString());
+            string? text = el.GetString();
+            var parsed = ParseManualBbox(text);
             if (parsed.Success)
             {
                 extent = (parsed.Bbox.MinLon, parsed.Bbox.MinLat, parsed.Bbox.MaxLon, parsed.Bbox.MaxLat);
                 return true;
+            }
+
+            if (!string.IsNullOrWhiteSpace(text))
+            {
+                string trimmed = text.Trim();
+                if (trimmed.StartsWith('{') || trimmed.StartsWith('['))
+                {
+                    try
+                    {
+                        using var doc = JsonDocument.Parse(trimmed);
+                        if (TryReadExtentElement(doc.RootElement, out var jsonExtent) &&
+                            jsonExtent.MaxX > jsonExtent.MinX && jsonExtent.MaxY > jsonExtent.MinY)
+                        {
+                            extent = jsonExtent;
+                            return true;
+                        }
+                    }
+                    catch (JsonException)
+                    {
+                        // Ignore malformed JSON string.
+                    }
+                }
             }
         }
 
@@ -1264,7 +1309,7 @@ public static partial class RoiResolver
             Math.Clamp(box.CenterLat + halfLat, -GeoBoundingBox.MaxMercatorLatitude, GeoBoundingBox.MaxMercatorLatitude));
     }
 
-    private static List<(List<(double X, double Y)> Points, bool IsClosed)> ExtractRawFeatureRings(JsonElement geomResp, int maxTotalVertices)
+    internal static List<(List<(double X, double Y)> Points, bool IsClosed)> ExtractRawFeatureRings(JsonElement geomResp, int maxTotalVertices)
     {
         var rings = new List<(List<(double X, double Y)>, bool)>();
         if (geomResp.ValueKind != JsonValueKind.Object || !geomResp.TryGetProperty("features", out JsonElement featEl))
@@ -1287,34 +1332,20 @@ public static partial class RoiResolver
             if (arr.ValueKind != JsonValueKind.Array) return rings;
 
             int totalVertices = 0;
+            var featureRings = new List<(List<(double X, double Y)> Points, bool IsClosed)>();
             foreach (JsonElement feat in arr.EnumerateArray())
             {
-                string geomType = ReadOptionalString(feat, "type") ?? string.Empty;
-                bool isPoly = geomType.Contains("Polygon", StringComparison.OrdinalIgnoreCase);
-
-                if (!feat.TryGetProperty("parts", out JsonElement parts) || parts.ValueKind != JsonValueKind.Array)
+                if (totalVertices >= maxTotalVertices)
                 {
-                    continue;
+                    break;
                 }
 
-                foreach (JsonElement part in parts.EnumerateArray())
+                featureRings.Clear();
+                ExtractFeatureCoordinateRings(feat, featureRings);
+
+                foreach (var (candidatePts, isClosed) in featureRings)
                 {
-                    if (!part.TryGetProperty("coordinates", out JsonElement coords) || coords.ValueKind != JsonValueKind.Array)
-                    {
-                        continue;
-                    }
-
-                    bool isClosed = isPoly || (part.TryGetProperty("isClosed", out JsonElement cl) && cl.ValueKind == JsonValueKind.True);
-                    var rawPts = new List<(double X, double Y)>();
-                    foreach (JsonElement pt in coords.EnumerateArray())
-                    {
-                        if (TryReadPointXY(pt, out double x, out double y))
-                        {
-                            rawPts.Add((x, y));
-                        }
-                    }
-
-                    if (rawPts.Count == 0)
+                    if (candidatePts.Count == 0)
                     {
                         continue;
                     }
@@ -1326,6 +1357,7 @@ public static partial class RoiResolver
                         break;
                     }
 
+                    List<(double X, double Y)> rawPts = candidatePts;
                     if (rawPts.Count > remaining && rawPts.Count > 16)
                     {
                         int stride = Math.Max(2, (int)Math.Ceiling(rawPts.Count / (double)Math.Min(remaining, 256)));
@@ -1358,6 +1390,185 @@ public static partial class RoiResolver
         }
 
         return rings;
+    }
+
+    private static string ResolveFeatureGeometryType(JsonElement feat)
+    {
+        if (feat.ValueKind != JsonValueKind.Object)
+        {
+            return string.Empty;
+        }
+
+        string? geomType = ReadOptionalString(feat, "type")
+                           ?? ReadOptionalString(feat, "geometry_type")
+                           ?? ReadOptionalString(feat, "geometryType");
+
+        if ((string.IsNullOrWhiteSpace(geomType) ||
+             string.Equals(geomType, "Feature", StringComparison.OrdinalIgnoreCase)) &&
+            feat.TryGetProperty("geometry", out JsonElement geomObj) &&
+            geomObj.ValueKind == JsonValueKind.Object)
+        {
+            geomType = ReadOptionalString(geomObj, "type")
+                       ?? ReadOptionalString(geomObj, "geometry_type")
+                       ?? ReadOptionalString(geomObj, "geometryType")
+                       ?? geomType;
+        }
+
+        return geomType ?? string.Empty;
+    }
+
+    private static bool IsPolygonGeometryType(string geomType) =>
+        geomType.Contains("Polygon", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsMultiPointGeometryType(string geomType) =>
+        geomType.Contains("MultiPoint", StringComparison.OrdinalIgnoreCase);
+
+    private static void ExtractFeatureCoordinateRings(
+        JsonElement feat,
+        List<(List<(double X, double Y)> Points, bool IsClosed)> output,
+        bool inheritedPoly = false,
+        bool inheritedMultiPoint = false,
+        int depth = 0)
+    {
+        if (depth > 8 || feat.ValueKind != JsonValueKind.Object)
+        {
+            return;
+        }
+
+        string geomType = ResolveFeatureGeometryType(feat);
+        bool isPoly = inheritedPoly || IsPolygonGeometryType(geomType);
+        bool isMultiPoint = inheritedMultiPoint || IsMultiPointGeometryType(geomType);
+
+        // 1. GeoPreviewer parts wrapper on feature/geometry
+        if (feat.TryGetProperty("parts", out JsonElement parts) && parts.ValueKind == JsonValueKind.Array)
+        {
+            int countBefore = output.Count;
+            ExtractFromPartsArray(parts, isPoly, isMultiPoint, output);
+            if (output.Count > countBefore)
+            {
+                return;
+            }
+        }
+
+        // 2. Direct coordinates on feature or geometry (5.0.3 / standard GeoJSON)
+        if (feat.TryGetProperty("coordinates", out JsonElement directCoords))
+        {
+            ExtractFromCoordinatesElement(directCoords, isPoly, isMultiPoint && !isPoly, output);
+            return;
+        }
+
+        // 3. Nested GeoJSON geometry object (geometry.parts / geometry.coordinates / geometry.geometries)
+        if (feat.TryGetProperty("geometry", out JsonElement geomObj) && geomObj.ValueKind == JsonValueKind.Object)
+        {
+            ExtractFeatureCoordinateRings(geomObj, output, isPoly, isMultiPoint, depth + 1);
+            return;
+        }
+
+        // 4. GeoJSON GeometryCollection (geometries array)
+        if (feat.TryGetProperty("geometries", out JsonElement geoms) && geoms.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement subGeom in geoms.EnumerateArray())
+            {
+                ExtractFeatureCoordinateRings(subGeom, output, isPoly, isMultiPoint, depth + 1);
+            }
+        }
+    }
+
+    private static void ExtractFromPartsArray(
+        JsonElement parts,
+        bool isPoly,
+        bool isMultiPoint,
+        List<(List<(double X, double Y)> Points, bool IsClosed)> output)
+    {
+        foreach (JsonElement part in parts.EnumerateArray())
+        {
+            if (part.ValueKind != JsonValueKind.Object || !part.TryGetProperty("coordinates", out JsonElement coords))
+            {
+                continue;
+            }
+
+            bool isClosed = isPoly || (part.TryGetProperty("isClosed", out JsonElement cl) && cl.ValueKind == JsonValueKind.True);
+            ExtractFromCoordinatesElement(coords, isClosed, isMultiPoint && !isClosed, output);
+        }
+    }
+
+    private static void ExtractFromCoordinatesElement(
+        JsonElement coords,
+        bool isClosed,
+        bool splitPointsAsSingletons,
+        List<(List<(double X, double Y)> Points, bool IsClosed)> output)
+    {
+        var sequences = new List<List<(double X, double Y)>>();
+        CollectCoordinateSequences(coords, sequences);
+        foreach (var seq in sequences)
+        {
+            if (seq.Count == 0)
+            {
+                continue;
+            }
+
+            if (splitPointsAsSingletons && seq.Count > 1)
+            {
+                foreach (var pt in seq)
+                {
+                    output.Add(([pt], false));
+                }
+            }
+            else
+            {
+                output.Add((seq, isClosed));
+            }
+        }
+    }
+
+    private static void CollectCoordinateSequences(
+        JsonElement coords,
+        List<List<(double X, double Y)>> sequences,
+        int depth = 0)
+    {
+        if (depth > 8)
+        {
+            return;
+        }
+
+        // Single point: [x, y(, z, m)] or { x, y(, z, m) }
+        if (TryReadPointXY(coords, out double px, out double py))
+        {
+            sequences.Add([(px, py)]);
+            return;
+        }
+
+        if (coords.ValueKind != JsonValueKind.Array)
+        {
+            return;
+        }
+
+        List<(double X, double Y)>? currentSeq = null;
+        foreach (JsonElement item in coords.EnumerateArray())
+        {
+            if (TryReadPointXY(item, out double x, out double y))
+            {
+                currentSeq ??= new List<(double X, double Y)>();
+                currentSeq.Add((x, y));
+            }
+            else if (item.ValueKind == JsonValueKind.Array &&
+                     item.GetArrayLength() > 0 &&
+                     item[0].ValueKind is JsonValueKind.Array or JsonValueKind.Object)
+            {
+                if (currentSeq is { Count: > 0 })
+                {
+                    sequences.Add(currentSeq);
+                    currentSeq = null;
+                }
+
+                CollectCoordinateSequences(item, sequences, depth + 1);
+            }
+        }
+
+        if (currentSeq is { Count: > 0 })
+        {
+            sequences.Add(currentSeq);
+        }
     }
 
     private static async Task<List<VectorOverlayRenderer.OverlayRing>> ProjectRingsToWgs84Async(
@@ -1460,7 +1671,7 @@ public static partial class RoiResolver
         return result;
     }
 
-    private static (double Lon, double Lat)[]? TryExtractOrderedTransformedPoints(JsonElement response, int expectedCount)
+    internal static (double Lon, double Lat)[]? TryExtractOrderedTransformedPoints(JsonElement response, int expectedCount)
     {
         if (response.ValueKind != JsonValueKind.Object || !response.TryGetProperty("records", out JsonElement recEl))
         {
@@ -1517,6 +1728,130 @@ public static partial class RoiResolver
     [GeneratedRegex(@"(?<!\d)(19[89]\d|20\d{2})(?!\d)", RegexOptions.CultureInvariant)]
     private static partial Regex StandaloneYearRegex();
 
+    internal static bool IsValidLayerSchemaResponse(JsonElement schema)
+    {
+        if (schema.ValueKind != JsonValueKind.Object || HasSchemaErrorIndicator(schema))
+        {
+            return false;
+        }
+
+        string[] nameKeys = ["table_name", "display_name", "name", "layer_name"];
+        foreach (string key in nameKeys)
+        {
+            if (!string.IsNullOrWhiteSpace(ReadOptionalString(schema, key)))
+            {
+                return true;
+            }
+        }
+
+        if (TryReadNonNegativeLong(schema, "row_count", out _))
+        {
+            return true;
+        }
+
+        if (schema.TryGetProperty("fields", out JsonElement fieldsEl))
+        {
+            if (fieldsEl.ValueKind == JsonValueKind.Array)
+            {
+                return true;
+            }
+
+            if (fieldsEl.ValueKind == JsonValueKind.String)
+            {
+                string? rawFields = fieldsEl.GetString();
+                if (!string.IsNullOrWhiteSpace(rawFields))
+                {
+                    try
+                    {
+                        using var doc = JsonDocument.Parse(rawFields);
+                        if (doc.RootElement.ValueKind == JsonValueKind.Array)
+                        {
+                            return true;
+                        }
+                    }
+                    catch (JsonException)
+                    {
+                        // Ignore malformed fields string.
+                    }
+                }
+            }
+        }
+
+        if (TryExtractExtent(schema, out _))
+        {
+            return true;
+        }
+
+        string[] metadataKeys = ["spatial_reference", "crs", "geometry_type", "geometryType", "source_path"];
+        foreach (string key in metadataKeys)
+        {
+            if (!string.IsNullOrWhiteSpace(ReadOptionalString(schema, key)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasSchemaErrorIndicator(JsonElement schema)
+    {
+        if (schema.TryGetProperty("ok", out JsonElement okEl) && okEl.ValueKind == JsonValueKind.False)
+        {
+            return true;
+        }
+
+        if (schema.TryGetProperty("success", out JsonElement succEl) && succEl.ValueKind == JsonValueKind.False)
+        {
+            return true;
+        }
+
+        string[] errorKeys = ["error", "error_message", "errorMessage"];
+        foreach (string key in errorKeys)
+        {
+            if (!schema.TryGetProperty(key, out JsonElement errEl))
+            {
+                continue;
+            }
+
+            if (errEl.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined or JsonValueKind.False)
+            {
+                continue;
+            }
+
+            if (errEl.ValueKind == JsonValueKind.String && string.IsNullOrWhiteSpace(errEl.GetString()))
+            {
+                continue;
+            }
+
+            return true;
+        }
+
+        return false;
+    }
+
+    internal static bool MatchesSchemaLayerName(JsonElement schema, string layerName)
+    {
+        if (string.IsNullOrWhiteSpace(layerName) || schema.ValueKind != JsonValueKind.Object)
+        {
+            return false;
+        }
+
+        string target = layerName.Trim();
+        string[] candidateKeys = ["table_name", "display_name", "name", "layer_name"];
+        foreach (string key in candidateKeys)
+        {
+            string? val = ReadOptionalString(schema, key);
+            if (!string.IsNullOrWhiteSpace(val) &&
+                string.Equals(val.Trim(), target, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     internal static async Task<Dictionary<string, object?>?> ResolveExplicitLayerRefAsync(
         IPluginContext context,
         CancellationToken cancellationToken)
@@ -1528,17 +1863,10 @@ public static partial class RoiResolver
             return null;
         }
 
-        if (snapshot.ValueKind == JsonValueKind.Object)
+        int? explicitTid = ReadOptionalInt(snapshot, "layer.tableId") ?? ReadOptionalInt(snapshot, "layer.table_id");
+        if (explicitTid.HasValue)
         {
-            if (snapshot.TryGetProperty("layer.tableId", out JsonElement tid1) && tid1.ValueKind == JsonValueKind.Number && tid1.TryGetInt32(out int explicitTid))
-            {
-                return new Dictionary<string, object?> { ["path"] = layerPath, ["tableId"] = explicitTid };
-            }
-
-            if (snapshot.TryGetProperty("layer.table_id", out JsonElement tid2) && tid2.ValueKind == JsonValueKind.Number && tid2.TryGetInt32(out int explicitTid2))
-            {
-                return new Dictionary<string, object?> { ["path"] = layerPath, ["tableId"] = explicitTid2 };
-            }
+            return new Dictionary<string, object?> { ["path"] = layerPath, ["tableId"] = explicitTid.Value };
         }
 
         string layerName = ReadOptionalString(snapshot, "layer.name") ?? string.Empty;
@@ -1549,61 +1877,82 @@ public static partial class RoiResolver
             return new Dictionary<string, object?> { ["path"] = layerPath, ["tableId"] = cachedTid };
         }
 
-        // Single-layer files or missing metadata: default to 0, otherwise probe tableId 0..15 via layer.schema
-        // to match multi-folder KMZ / multi-table GDB / GPKG sub-layers accurately.
-        int matchedTid = 0;
-        if (!string.IsNullOrWhiteSpace(layerName) || expectedCount > 0)
+        // Always probe 0..MaxProbeTableId (inclusive) via layer.schema without early exit on misses,
+        // because FileGDB user tables can have arbitrary gaps from deleted feature classes.
+        bool seenAnyValid = false;
+        int validTableCount = 0;
+        int? firstValidTid = null;
+        int? exactNameMatch = null;
+        int? countOnlyMatch = null;
+
+        for (int tid = 0; tid <= MaxProbeTableId; tid++)
         {
-            int? countOnlyMatch = null;
-            for (int tid = 0; tid < MaxProbeTableId; tid++)
+            cancellationToken.ThrowIfCancellationRequested();
+            try
             {
-                try
+                JsonElement schema = await context.InvokeAsync(
+                    "layer.schema",
+                    JsonSerializer.SerializeToElement(new { layer = new { path = layerPath, tableId = tid } }),
+                    cancellationToken).ConfigureAwait(false);
+
+                if (!IsValidLayerSchemaResponse(schema))
                 {
-                    JsonElement schema = await context.InvokeAsync(
-                        "layer.schema",
-                        JsonSerializer.SerializeToElement(new { layer = new { path = layerPath, tableId = tid } }),
-                        cancellationToken).ConfigureAwait(false);
-
-                    string? schemaName = ReadOptionalString(schema, "name")
-                                         ?? ReadOptionalString(schema, "display_name")
-                                         ?? ReadOptionalString(schema, "layer_name");
-                    long rowCount = ReadOptionalLong(schema, "row_count");
-
-                    if (!string.IsNullOrWhiteSpace(layerName) &&
-                        !string.IsNullOrWhiteSpace(schemaName) &&
-                        string.Equals(schemaName.Trim(), layerName.Trim(), StringComparison.OrdinalIgnoreCase))
-                    {
-                        matchedTid = tid;
-                        countOnlyMatch = null;
-                        break;
-                    }
-
-                    if (expectedCount > 0 && rowCount == expectedCount && !countOnlyMatch.HasValue)
-                    {
-                        countOnlyMatch = tid;
-                    }
+                    continue;
                 }
-                catch (OperationCanceledException)
+
+                seenAnyValid = true;
+                validTableCount++;
+                firstValidTid ??= tid;
+
+                if (MatchesSchemaLayerName(schema, layerName))
                 {
-                    throw;
+                    exactNameMatch = tid;
+                    break;
                 }
-                catch
+
+                long rowCount = ReadOptionalLong(schema, "row_count");
+                if (expectedCount > 0 && rowCount == expectedCount && !countOnlyMatch.HasValue)
                 {
-                    // Stop probing once we hit an invalid tableId beyond the last layer.
-                    if (tid > 0)
-                    {
-                        break;
-                    }
+                    countOnlyMatch = tid;
                 }
             }
-
-            if (countOnlyMatch.HasValue)
+            catch (OperationCanceledException)
             {
-                matchedTid = countOnlyMatch.Value;
+                throw;
+            }
+            catch
+            {
+                // Never break early on misses; continue scanning 0..MaxProbeTableId unless exact layer name matched.
             }
         }
 
-        TableIdCache[cacheKey] = matchedTid;
+        int matchedTid;
+        if (exactNameMatch.HasValue)
+        {
+            matchedTid = exactNameMatch.Value;
+        }
+        else if (countOnlyMatch.HasValue)
+        {
+            matchedTid = countOnlyMatch.Value;
+        }
+        else if (validTableCount == 1 && firstValidTid.HasValue)
+        {
+            matchedTid = firstValidTid.Value;
+        }
+        else if (firstValidTid.HasValue)
+        {
+            matchedTid = firstValidTid.Value;
+        }
+        else
+        {
+            matchedTid = 0;
+        }
+
+        if (seenAnyValid)
+        {
+            TableIdCache[cacheKey] = matchedTid;
+        }
+
         return new Dictionary<string, object?> { ["path"] = layerPath, ["tableId"] = matchedTid };
     }
 
@@ -1736,9 +2085,14 @@ public static partial class RoiResolver
             catch when (!string.IsNullOrWhiteSpace(layerPath))
             {
                 Dictionary<string, object?>? layerRef = await ResolveExplicitLayerRefAsync(context, cancellationToken).ConfigureAwait(false);
+                if (layerRef is null)
+                {
+                    throw new InvalidOperationException("无法解析显式图层引用。");
+                }
+
                 schema = await context.InvokeAsync(
                     "layer.schema",
-                    JsonSerializer.SerializeToElement(new { layer = layerRef ?? new Dictionary<string, object?> { ["path"] = layerPath, ["tableId"] = 0 } }),
+                    JsonSerializer.SerializeToElement(new { layer = layerRef }),
                     cancellationToken).ConfigureAwait(false);
             }
 
@@ -2070,30 +2424,21 @@ public static partial class RoiResolver
             double maxX = double.NegativeInfinity;
             double maxY = double.NegativeInfinity;
 
+            var featureRings = new List<(List<(double X, double Y)> Points, bool IsClosed)>();
             foreach (JsonElement feat in arrayElem.EnumerateArray())
             {
-                if (!feat.TryGetProperty("parts", out JsonElement parts) || parts.ValueKind != JsonValueKind.Array)
-                {
-                    continue;
-                }
+                featureRings.Clear();
+                ExtractFeatureCoordinateRings(feat, featureRings);
 
-                foreach (JsonElement part in parts.EnumerateArray())
+                foreach (var (pts, _) in featureRings)
                 {
-                    if (!part.TryGetProperty("coordinates", out JsonElement coords) || coords.ValueKind != JsonValueKind.Array)
+                    foreach (var (x, y) in pts)
                     {
-                        continue;
-                    }
-
-                    foreach (JsonElement pt in coords.EnumerateArray())
-                    {
-                        if (TryReadPointXY(pt, out double x, out double y))
-                        {
-                            if (x < minX) minX = x;
-                            if (y < minY) minY = y;
-                            if (x > maxX) maxX = x;
-                            if (y > maxY) maxY = y;
-                            vertexCount++;
-                        }
+                        if (x < minX) minX = x;
+                        if (y < minY) minY = y;
+                        if (x > maxX) maxX = x;
+                        if (y > maxY) maxY = y;
+                        vertexCount++;
                     }
                 }
             }
@@ -2219,9 +2564,12 @@ public static partial class RoiResolver
         }
         catch
         {
-            if (command.StartsWith("geometry.source", StringComparison.Ordinal))
+            bool isGeometrySource = command.StartsWith("geometry.source", StringComparison.Ordinal);
+            Dictionary<string, object?>? layerRef = null;
+
+            if (isGeometrySource)
             {
-                Dictionary<string, object?>? layerRef = await ResolveExplicitLayerRefAsync(context, cancellationToken).ConfigureAwait(false);
+                layerRef = await ResolveExplicitLayerRefAsync(context, cancellationToken).ConfigureAwait(false);
                 if (layerRef is not null)
                 {
                     try
@@ -2246,10 +2594,28 @@ public static partial class RoiResolver
                 }
             }
 
-            return await context.InvokeAsync(
-                command,
-                JsonSerializer.SerializeToElement(stringPayload),
-                cancellationToken).ConfigureAwait(false);
+            try
+            {
+                return await context.InvokeAsync(
+                    command,
+                    JsonSerializer.SerializeToElement(stringPayload),
+                    cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch when (isGeometrySource && layerRef is not null)
+            {
+                var stringWithLayer = new Dictionary<string, object?>(stringPayload, StringComparer.Ordinal)
+                {
+                    ["layer"] = layerRef,
+                };
+                return await context.InvokeAsync(
+                    command,
+                    JsonSerializer.SerializeToElement(stringWithLayer),
+                    cancellationToken).ConfigureAwait(false);
+            }
         }
     }
 
@@ -2296,26 +2662,42 @@ public static partial class RoiResolver
         return result;
     }
 
-    private static bool TryReadExtentElement(JsonElement el, out (double MinX, double MinY, double MaxX, double MaxY) extent)
+    internal static bool TryReadExtentElement(JsonElement el, out (double MinX, double MinY, double MaxX, double MaxY) extent)
     {
         extent = default;
-        if (el.ValueKind == JsonValueKind.Array && el.GetArrayLength() >= 4)
+        if (el.ValueKind == JsonValueKind.Array)
         {
-            if (TryGetFiniteDouble(el[0], out double x0) &&
-                TryGetFiniteDouble(el[1], out double y0) &&
-                TryGetFiniteDouble(el[2], out double x1) &&
-                TryGetFiniteDouble(el[3], out double y1))
+            int len = el.GetArrayLength();
+            if (len == 6)
             {
-                extent = (Math.Min(x0, x1), Math.Min(y0, y1), Math.Max(x0, x1), Math.Max(y0, y1));
-                return true;
+                // RFC-7946 3D bbox: [minX, minY, minZ, maxX, maxY, maxZ]
+                if (TryGetFiniteDouble(el[0], out double x0) &&
+                    TryGetFiniteDouble(el[1], out double y0) &&
+                    TryGetFiniteDouble(el[3], out double x1) &&
+                    TryGetFiniteDouble(el[4], out double y1))
+                {
+                    extent = (Math.Min(x0, x1), Math.Min(y0, y1), Math.Max(x0, x1), Math.Max(y0, y1));
+                    return true;
+                }
+            }
+            else if (len == 4)
+            {
+                if (TryGetFiniteDouble(el[0], out double x0) &&
+                    TryGetFiniteDouble(el[1], out double y0) &&
+                    TryGetFiniteDouble(el[2], out double x1) &&
+                    TryGetFiniteDouble(el[3], out double y1))
+                {
+                    extent = (Math.Min(x0, x1), Math.Min(y0, y1), Math.Max(x0, x1), Math.Max(y0, y1));
+                    return true;
+                }
             }
         }
         else if (el.ValueKind == JsonValueKind.Object)
         {
-            if (TryReadPropDouble(el, ["minX", "MinX", "xmin", "XMin"], out double x0) &&
-                TryReadPropDouble(el, ["minY", "MinY", "ymin", "YMin"], out double y0) &&
-                TryReadPropDouble(el, ["maxX", "MaxX", "xmax", "XMax"], out double x1) &&
-                TryReadPropDouble(el, ["maxY", "MaxY", "ymax", "YMax"], out double y1))
+            if (TryReadPropDouble(el, ["minX", "MinX", "xmin", "XMin", "min_x"], out double x0) &&
+                TryReadPropDouble(el, ["minY", "MinY", "ymin", "YMin", "min_y"], out double y0) &&
+                TryReadPropDouble(el, ["maxX", "MaxX", "xmax", "XMax", "max_x"], out double x1) &&
+                TryReadPropDouble(el, ["maxY", "MaxY", "ymax", "YMax", "max_y"], out double y1))
             {
                 extent = (Math.Min(x0, x1), Math.Min(y0, y1), Math.Max(x0, x1), Math.Max(y0, y1));
                 return true;
@@ -2325,14 +2707,14 @@ public static partial class RoiResolver
         return false;
     }
 
-    private static bool TryReadPointXY(JsonElement pt, out double x, out double y)
+    internal static bool TryReadPointXY(JsonElement pt, out double x, out double y)
     {
         x = 0;
         y = 0;
         if (pt.ValueKind == JsonValueKind.Object)
         {
-            return TryReadPropDouble(pt, ["x", "X", "lon"], out x) &&
-                   TryReadPropDouble(pt, ["y", "Y", "lat"], out y);
+            return TryReadPropDouble(pt, ["x", "X", "lon", "Lon", "LON", "longitude", "Longitude"], out x) &&
+                   TryReadPropDouble(pt, ["y", "Y", "lat", "Lat", "LAT", "latitude", "Latitude"], out y);
         }
 
         if (pt.ValueKind == JsonValueKind.Array && pt.GetArrayLength() >= 2)
@@ -2388,14 +2770,68 @@ public static partial class RoiResolver
         return null;
     }
 
-    private static long ReadOptionalLong(JsonElement obj, string prop)
+    private static int? ReadOptionalInt(JsonElement obj, string prop)
     {
-        if (obj.ValueKind == JsonValueKind.Object &&
-            obj.TryGetProperty(prop, out JsonElement val) &&
-            val.ValueKind == JsonValueKind.Number &&
-            val.TryGetInt64(out long n))
+        if (obj.ValueKind != JsonValueKind.Object || !obj.TryGetProperty(prop, out JsonElement val))
+        {
+            return null;
+        }
+
+        if (val.ValueKind == JsonValueKind.Number && val.TryGetInt32(out int n))
         {
             return n;
+        }
+
+        if (val.ValueKind == JsonValueKind.String &&
+            int.TryParse(val.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed))
+        {
+            return parsed;
+        }
+
+        return null;
+    }
+
+    private static bool TryReadNonNegativeLong(JsonElement obj, string prop, out long value)
+    {
+        value = 0;
+        if (obj.ValueKind != JsonValueKind.Object || !obj.TryGetProperty(prop, out JsonElement val))
+        {
+            return false;
+        }
+
+        if (val.ValueKind == JsonValueKind.Number && val.TryGetInt64(out long n) && n >= 0)
+        {
+            value = n;
+            return true;
+        }
+
+        if (val.ValueKind == JsonValueKind.String &&
+            long.TryParse(val.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsed) &&
+            parsed >= 0)
+        {
+            value = parsed;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static long ReadOptionalLong(JsonElement obj, string prop)
+    {
+        if (obj.ValueKind != JsonValueKind.Object || !obj.TryGetProperty(prop, out JsonElement val))
+        {
+            return 0;
+        }
+
+        if (val.ValueKind == JsonValueKind.Number && val.TryGetInt64(out long n))
+        {
+            return n;
+        }
+
+        if (val.ValueKind == JsonValueKind.String &&
+            long.TryParse(val.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsed))
+        {
+            return parsed;
         }
 
         return 0;
