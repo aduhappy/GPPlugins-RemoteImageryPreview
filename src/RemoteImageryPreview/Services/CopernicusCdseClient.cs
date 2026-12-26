@@ -39,7 +39,7 @@ public readonly record struct CdseCredentialResolution(
 public sealed class CdseNotConfiguredException : InvalidOperationException
 {
     public const string DefaultGuidanceMessage =
-        "未配置哥白尼 CDSE 密钥：请在上方填写 Client ID 与 Client Secret 并点击「保存并验证」（或在插件设置/环境变量中配置），也可直接切换免登录的「哥白尼 S2 年度无云 (EOX)」或「Sentinel-2 L2A」。";
+        "未配置哥白尼 CDSE 密钥：请在上方凭据框填写 Client ID 与 Client Secret 并点击「保存并验证」（仅存本地私有文件 cdse_credentials.json），或配置环境变量 CDSE_CLIENT_ID / CDSE_CLIENT_SECRET；也可直接切换免登录的「哥白尼 S2 年度无云 (EOX)」或「Sentinel-2 L2A」。";
 
     public CdseNotConfiguredException(string? message = null)
         : base(string.IsNullOrWhiteSpace(message) ? DefaultGuidanceMessage : message)
@@ -49,7 +49,7 @@ public sealed class CdseNotConfiguredException : InvalidOperationException
 
 /// <summary>
 /// Manages optional Copernicus CDSE OAuth2 credentials in a private file inside the plugin data directory.
-/// Resolution priority: private file (cdse_credentials.json) &gt; plugin.json settings &gt; environment variables (CDSE_CLIENT_ID / CDSE_CLIENT_SECRET).
+/// Resolution priority: private file (cdse_credentials.json) &gt; legacy plugin.json settings (backward-compatible) &gt; environment variables (CDSE_CLIENT_ID / CDSE_CLIENT_SECRET).
 /// </summary>
 public static class CdseCredentialStore
 {
@@ -339,7 +339,7 @@ public sealed partial class CopernicusCdseClient : IDisposable
             string body = await resp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
             {
-                string snippet = SanitizeSensitiveText(TruncateSnippet(body, 200), credentials.ClientSecret, _cachedToken);
+                string snippet = FormatErrorSnippet(body, 200, credentials.ClientSecret, _cachedToken);
                 throw new HttpRequestException($"哥白尼 CDSE OAuth2 鉴权失败 (HTTP {(int)resp.StatusCode}): {snippet}");
             }
 
@@ -692,17 +692,149 @@ public sealed partial class CopernicusCdseClient : IDisposable
 
                 string trimmed = secret.Trim();
                 text = text.Replace(trimmed, "[REDACTED]", StringComparison.Ordinal);
-                string escaped = Uri.EscapeDataString(trimmed);
-                if (!string.Equals(escaped, trimmed, StringComparison.Ordinal))
+
+                string uriEscaped = Uri.EscapeDataString(trimmed);
+                if (!string.Equals(uriEscaped, trimmed, StringComparison.Ordinal))
                 {
-                    text = text.Replace(escaped, "[REDACTED]", StringComparison.Ordinal);
+                    text = text.Replace(uriEscaped, "[REDACTED]", StringComparison.Ordinal);
+                }
+
+                string jsonEscaped = JsonEncodedText.Encode(trimmed).ToString();
+                if (!string.Equals(jsonEscaped, trimmed, StringComparison.Ordinal))
+                {
+                    text = text.Replace(jsonEscaped, "[REDACTED]", StringComparison.Ordinal);
+                }
+
+                string slashQuoteEscaped = trimmed
+                    .Replace("\\", "\\\\", StringComparison.Ordinal)
+                    .Replace("\"", "\\\"", StringComparison.Ordinal);
+                if (!string.Equals(slashQuoteEscaped, trimmed, StringComparison.Ordinal) &&
+                    !string.Equals(slashQuoteEscaped, jsonEscaped, StringComparison.Ordinal))
+                {
+                    text = text.Replace(slashQuoteEscaped, "[REDACTED]", StringComparison.Ordinal);
                 }
             }
         }
 
         text = BearerTokenRegex().Replace(text, "Bearer [REDACTED]");
+        text = AuthHeaderBasicRegex().Replace(text, "$1[REDACTED]");
         text = JsonSecretFieldRegex().Replace(text, "$1\"[REDACTED]\"");
+        text = KeyValueSecretRegex().Replace(text, "$1[REDACTED]");
         return text;
+    }
+
+    internal static string FormatErrorSnippet(string? rawBody, int maxLength, params string?[] secrets)
+    {
+        if (string.IsNullOrWhiteSpace(rawBody) || maxLength <= 0)
+        {
+            return string.Empty;
+        }
+
+        if (TryExtractSafeJsonErrorDetail(rawBody, out string? extractedJsonError))
+        {
+            if (string.IsNullOrWhiteSpace(extractedJsonError))
+            {
+                return "（服务端未返回可读错误详情）";
+            }
+
+            string safeJsonDetail = SanitizeSensitiveText(extractedJsonError, secrets);
+            return TruncateSnippet(safeJsonDetail, maxLength);
+        }
+
+        string sanitizedFull = SanitizeSensitiveText(rawBody, secrets);
+        return TruncateSnippet(sanitizedFull, maxLength);
+    }
+
+    private static bool TryExtractSafeJsonErrorDetail(string rawBody, out string? detail)
+    {
+        detail = null;
+        string candidate = rawBody.TrimStart('\uFEFF');
+        ReadOnlySpan<char> trimmed = candidate.AsSpan().TrimStart();
+        if (trimmed.IsEmpty || trimmed[0] != '{')
+        {
+            return false;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(candidate);
+            JsonElement root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            var parts = new List<string>(4);
+            AppendSafeJsonStringField(root, "error", parts);
+            if (TryGetPropertyIgnoreCase(root, "error", out JsonElement errorObj) &&
+                errorObj.ValueKind == JsonValueKind.Object)
+            {
+                AppendSafeJsonStringField(errorObj, "code", parts);
+                AppendSafeJsonStringField(errorObj, "reason", parts);
+                AppendSafeJsonStringField(errorObj, "error_description", parts);
+                AppendSafeJsonStringField(errorObj, "message", parts);
+                AppendSafeJsonStringField(errorObj, "detail", parts);
+            }
+
+            AppendSafeJsonStringField(root, "code", parts);
+            AppendSafeJsonStringField(root, "reason", parts);
+            AppendSafeJsonStringField(root, "error_description", parts);
+            AppendSafeJsonStringField(root, "message", parts);
+            AppendSafeJsonStringField(root, "detail", parts);
+
+            detail = parts.Count > 0 ? string.Join(": ", parts) : string.Empty;
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static void AppendSafeJsonStringField(JsonElement obj, string propertyName, List<string> parts)
+    {
+        if (!TryGetPropertyIgnoreCase(obj, propertyName, out JsonElement el) ||
+            el.ValueKind != JsonValueKind.String)
+        {
+            return;
+        }
+
+        string? value = el.GetString();
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return;
+        }
+
+        string trimmed = value.Trim();
+        foreach (string existing in parts)
+        {
+            if (string.Equals(existing, trimmed, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+        }
+
+        parts.Add(trimmed);
+    }
+
+    private static bool TryGetPropertyIgnoreCase(JsonElement obj, string propertyName, out JsonElement value)
+    {
+        if (obj.TryGetProperty(propertyName, out value))
+        {
+            return true;
+        }
+
+        foreach (JsonProperty prop in obj.EnumerateObject())
+        {
+            if (string.Equals(prop.Name, propertyName, StringComparison.OrdinalIgnoreCase))
+            {
+                value = prop.Value;
+                return true;
+            }
+        }
+
+        value = default;
+        return false;
     }
 
     private async Task<byte[]> SendProcessApiAsync(
@@ -737,8 +869,8 @@ public sealed partial class CopernicusCdseClient : IDisposable
             byte[] bodyBytes = await resp.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
             {
-                string rawErr = Encoding.UTF8.GetString(bodyBytes, 0, Math.Min(bodyBytes.Length, 240));
-                string safeErr = SanitizeSensitiveText(rawErr, credentials.ClientSecret, firstToken, secondToken);
+                string rawErr = Encoding.UTF8.GetString(bodyBytes);
+                string safeErr = FormatErrorSnippet(rawErr, 240, credentials.ClientSecret, firstToken, secondToken, _cachedToken);
                 throw new HttpRequestException($"哥白尼 CDSE Process API 请求失败 (HTTP {(int)resp.StatusCode}): {safeErr}");
             }
 
@@ -760,8 +892,14 @@ public sealed partial class CopernicusCdseClient : IDisposable
     [GeneratedRegex(@"Bearer\s+[A-Za-z0-9\-._~+/]+=*", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex BearerTokenRegex();
 
-    [GeneratedRegex(@"(""(?:access_token|refresh_token|client_secret|id_token)""\s*:\s*)""[^""]*""", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(\bAuthorization\s*:\s*Basic\s+)[A-Za-z0-9\-._~+/]+=*", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex AuthHeaderBasicRegex();
+
+    [GeneratedRegex(@"(""(?:access_token|refresh_token|client_secret|id_token|password|passwd|authorization|client_assertion|api_key|apikey|secret)""\s*:\s*)""(?:\\[\s\S]|[^""\\])*\\?(?:""|$)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex JsonSecretFieldRegex();
+
+    [GeneratedRegex(@"(\b(?:access_token|refresh_token|client_secret|id_token|password|passwd|client_assertion|api_key|apikey)\s*=\s*)(?!\[REDACTED\])(?:""(?:\\[\s\S]|[^""\\])*\\?(?:""|$)|'(?:\\[\s\S]|[^'\\])*\\?(?:'|$)|[^&\s""'}\],;]+)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex KeyValueSecretRegex();
 
     public void Dispose()
     {

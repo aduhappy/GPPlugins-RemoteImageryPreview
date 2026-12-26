@@ -1,7 +1,8 @@
 {
   "id": "remote.imagery.preview",
   "name": "免登录卫星影像预览",
-  "version": "0.0.8",
+  "author": "aduhappy",
+  "version": "0.0.9",
   "apiVersion": "1",
   "minApiVersion": "1.1",
   "managed": "RemoteImageryPreview.dll",
@@ -99,18 +100,6 @@
         "type": "text",
         "label": "默认导出目录（留空则用插件数据目录）",
         "bind": "export_dir",
-        "default": ""
-      },
-      {
-        "type": "text",
-        "label": "哥白尼 CDSE Client ID（可选，免登录可留空）",
-        "bind": "cdse_client_id",
-        "default": ""
-      },
-      {
-        "type": "text",
-        "label": "哥白尼 CDSE Client Secret（可选，免登录可留空）",
-        "bind": "cdse_client_secret",
         "default": ""
       }
     ]

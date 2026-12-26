@@ -7,6 +7,8 @@ using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
+using Avalonia.Controls.Templates;
 using Avalonia.Media;
 using GeoPreviewer.Contracts.DataSources;
 using GeoPreviewer.Contracts.Rendering;
@@ -66,6 +68,20 @@ internal static class Program
         await RunTestAsync(results, "Unit.CopernicusCdseOAuthProcessApiAndRedaction", () => TestCopernicusCdseOAuthProcessApiAndRedactionAsync(outDir));
         await RunTestAsync(results, "Unit.ProjectedResamplerTilePxGuardAndMinZoomBounds", TestProjectedResamplerTilePxGuardAndMinZoomBounds);
         await RunTestAsync(results, "Unit.TransientTileFailureCooldownAndSelfHeal", TestTransientTileFailureCooldownAndSelfHealAsync);
+        await RunTestAsync(results, "Unit.TemporalRangePresetsAndArchiveBounds", TestTemporalRangePresetsAndArchiveBounds);
+        await RunTestAsync(results, "Unit.CopernicusEoxDateRangeFilteringAndFallback", TestCopernicusEoxDateRangeFilteringAndFallbackAsync);
+        await RunTestAsync(results, "Unit.CustomDatePickerResolutionAndValidation", TestCustomDatePickerResolutionAndValidation);
+        await RunTestAsync(results, "Unit.TemporalAutoMatchUiSyncAndPanelState", TestTemporalAutoMatchUiSyncAndPanelStateAsync);
+        await RunTestAsync(results, "Unit.CdseManifestCleanupAndLegacyCompat", () => TestCdseManifestCleanupAndLegacyCompat(outDir));
+        await RunTestAsync(results, "Unit.StaleAsyncQueryDoesNotOverwriteNewerSourceOrYear", TestStaleAsyncQueryDoesNotOverwriteNewerSourceOrYear);
+        await RunTestAsync(results, "Unit.WaybackLockedReleaseFilterExclusionAutoUnlocksConsistently", TestWaybackLockedReleaseFilterExclusionAutoUnlocksConsistentlyAsync);
+        await RunTestAsync(results, "Unit.InvalidKeyboardDateValidationErrorBlocksRevertedQueryAndRecovers", TestInvalidKeyboardDateValidationErrorBlocksRevertedQueryAndRecoversAsync);
+        await RunTestAsync(results, "Unit.UnconfiguredCdseReportsInvalidCustomDateBeforeMissingCreds", () => TestUnconfiguredCdseReportsInvalidCustomDateBeforeMissingCredsAsync(outDir));
+        await RunTestAsync(results, "Unit.CdseAuthErrorCross200CharBoundaryRedaction", TestCdseAuthErrorCross200CharBoundaryRedactionAsync);
+        await RunTestAsync(results, "Unit.WaybackMidFlightLockToggleKeepsLockSceneAndOverlayConsistent", TestWaybackMidFlightLockToggleKeepsLockSceneAndOverlayConsistent);
+        await RunTestAsync(results, "Unit.EmptySearchClearsMainMapOverlayPreviewAndCopyButtons", TestEmptySearchClearsMainMapOverlayPreviewAndCopyButtons);
+        await RunTestAsync(results, "Unit.WaybackPreviewDownloadLockToggleKeepsScenePreviewAndXyzConsistent", TestWaybackPreviewDownloadLockToggleKeepsScenePreviewAndXyzConsistent);
+        await RunTestAsync(results, "Unit.OverlappingDelayedSearchCancelDoesNotAbortNewSceneRenderOnLock", TestOverlappingDelayedSearchCancelDoesNotAbortNewSceneRenderOnLock);
 
         if (runLive)
         {
@@ -2310,6 +2326,1544 @@ internal static class Program
             "Manual ClearFailedTiles must allow immediate self-heal retry.");
     }
 
+    private static void TestTemporalRangePresetsAndArchiveBounds()
+    {
+        // 1. All 8 presets and exact ordered Chinese labels
+        string[] expectedLabels =
+        [
+            "近 30 天",
+            "近 3 个月",
+            "近 6 个月",
+            "近 1 年",
+            "全部存档",
+            "按年份（生长季 5–10月）",
+            "按年份（全年）",
+            "自定义日期…",
+        ];
+        Assert(TemporalSelectionPolicy.Presets.Count == 8, $"Expected 8 temporal presets, got {TemporalSelectionPolicy.Presets.Count}.");
+        for (int i = 0; i < expectedLabels.Length; i++)
+        {
+            Assert(TemporalSelectionPolicy.Presets[i].Label == expectedLabels[i],
+                $"Preset[{i}] label mismatch: expected '{expectedLabels[i]}', got '{TemporalSelectionPolicy.Presets[i].Label}'.");
+        }
+
+        // 2. Archive min/max years and descending year lists per source
+        var today = new DateOnly(2026, 12, 26);
+        Assert(TemporalSelectionPolicy.GetMinArchiveYear(ImagerySource.EsriWayback) == 2014, "Wayback min year must be 2014.");
+        Assert(TemporalSelectionPolicy.GetMinArchiveYear(ImagerySource.Sentinel2L2A) == 2015, "S2 min year must be 2015.");
+        Assert(TemporalSelectionPolicy.GetMinArchiveYear(ImagerySource.LandsatC2L2) == 1984, "Landsat min year must be 1984.");
+        Assert(TemporalSelectionPolicy.GetMinArchiveYear(ImagerySource.CopernicusCdse) == 2015, "CDSE min year must be 2015.");
+        Assert(TemporalSelectionPolicy.GetMinArchiveYear(ImagerySource.CopernicusCloudless) == 2017, "EOX min year must be 2017.");
+        Assert(TemporalSelectionPolicy.GetMaxArchiveYear(ImagerySource.CopernicusCloudless, today) == 2025, "EOX max year must be 2025.");
+
+        IReadOnlyList<int> wbYears = TemporalSelectionPolicy.GetAvailableYears(ImagerySource.EsriWayback, today);
+        Assert(wbYears[0] == 2026 && wbYears[^1] == 2014 && wbYears.Count == 13, $"Wayback years mismatch: {wbYears[0]}..{wbYears[^1]} ({wbYears.Count}).");
+        IReadOnlyList<int> s2Years = TemporalSelectionPolicy.GetAvailableYears(ImagerySource.Sentinel2L2A, today);
+        Assert(s2Years[0] == 2026 && s2Years[^1] == 2015 && s2Years.Count == 12, $"S2 years mismatch: {s2Years[0]}..{s2Years[^1]}.");
+        IReadOnlyList<int> lsYears = TemporalSelectionPolicy.GetAvailableYears(ImagerySource.LandsatC2L2, today);
+        Assert(lsYears[0] == 2026 && lsYears[^1] == 1984 && lsYears.Count == 43, $"Landsat years mismatch: {lsYears[0]}..{lsYears[^1]}.");
+        IReadOnlyList<int> eoxYears = TemporalSelectionPolicy.GetAvailableYears(ImagerySource.CopernicusCloudless, today);
+        Assert(eoxYears[0] == 2025 && eoxYears[^1] == 2017 && eoxYears.Count == 9, $"EOX years mismatch: {eoxYears[0]}..{eoxYears[^1]}.");
+
+        // 3. Relative & AllArchive presets
+        Assert(TemporalSelectionPolicy.ResolvePresetDateRange(ImagerySource.Sentinel2L2A, TemporalRangePreset.Last30Days, null, today) ==
+               (today.AddDays(-30), today), "Last30Days mismatch.");
+        Assert(TemporalSelectionPolicy.ResolvePresetDateRange(ImagerySource.Sentinel2L2A, TemporalRangePreset.Last3Months, null, today) ==
+               (today.AddMonths(-3), today), "Last3Months mismatch.");
+        Assert(TemporalSelectionPolicy.ResolvePresetDateRange(ImagerySource.Sentinel2L2A, TemporalRangePreset.Last6Months, null, today) ==
+               (today.AddMonths(-6), today), "Last6Months mismatch.");
+        Assert(TemporalSelectionPolicy.ResolvePresetDateRange(ImagerySource.Sentinel2L2A, TemporalRangePreset.Last1Year, null, today) ==
+               (today.AddYears(-1), today), "Last1Year mismatch.");
+        Assert(TemporalSelectionPolicy.ResolvePresetDateRange(ImagerySource.EsriWayback, TemporalRangePreset.AllArchive, null, today) ==
+               (new DateOnly(2014, 1, 1), today), "Wayback AllArchive mismatch.");
+        Assert(TemporalSelectionPolicy.ResolvePresetDateRange(ImagerySource.Sentinel2L2A, TemporalRangePreset.AllArchive, null, today) ==
+               (new DateOnly(2015, 1, 1), today), "S2 AllArchive mismatch.");
+        Assert(TemporalSelectionPolicy.ResolvePresetDateRange(ImagerySource.LandsatC2L2, TemporalRangePreset.AllArchive, null, today) ==
+               (new DateOnly(1984, 1, 1), today), "Landsat AllArchive mismatch.");
+        Assert(TemporalSelectionPolicy.ResolvePresetDateRange(ImagerySource.CopernicusCdse, TemporalRangePreset.AllArchive, null, today) ==
+               (new DateOnly(2015, 1, 1), today), "CDSE AllArchive mismatch.");
+
+        // 4. YearGrowingSeason (reusing ImageryDatePolicy) & YearFull (with current-year truncation + source clamping)
+        Assert(TemporalSelectionPolicy.ResolvePresetDateRange(ImagerySource.Sentinel2L2A, TemporalRangePreset.YearGrowingSeason, 2021, today) ==
+               (new DateOnly(2021, 5, 1), new DateOnly(2021, 10, 15)), "S2 2021 growing season mismatch.");
+        Assert(TemporalSelectionPolicy.ResolvePresetDateRange(ImagerySource.Sentinel2L2A, TemporalRangePreset.YearGrowingSeason, 2010, today) ==
+               (new DateOnly(2015, 5, 1), new DateOnly(2015, 10, 15)), "S2 pre-2015 growing season must clamp to 2015.");
+        var todayEarly = new DateOnly(2026, 3, 10);
+        Assert(TemporalSelectionPolicy.ResolvePresetDateRange(ImagerySource.CopernicusCdse, TemporalRangePreset.YearGrowingSeason, 2026, todayEarly) ==
+               (new DateOnly(2026, 1, 1), todayEarly), "Pre-May current-year growing season fallback mismatch.");
+        var todayMid = new DateOnly(2026, 7, 15);
+        Assert(TemporalSelectionPolicy.ResolvePresetDateRange(ImagerySource.LandsatC2L2, TemporalRangePreset.YearGrowingSeason, 2026, todayMid) ==
+               (new DateOnly(2026, 5, 1), todayMid), "Mid-season current-year truncation mismatch.");
+
+        Assert(TemporalSelectionPolicy.ResolvePresetDateRange(ImagerySource.LandsatC2L2, TemporalRangePreset.YearFull, 1998, today) ==
+               (new DateOnly(1998, 1, 1), new DateOnly(1998, 12, 31)), "Landsat 1998 YearFull mismatch.");
+        Assert(TemporalSelectionPolicy.ResolvePresetDateRange(ImagerySource.EsriWayback, TemporalRangePreset.YearFull, 2026, todayMid) ==
+               (new DateOnly(2026, 1, 1), todayMid), "Current-year YearFull must truncate at today.");
+    }
+
+    private static async Task TestCopernicusEoxDateRangeFilteringAndFallbackAsync()
+    {
+        // 1. Direct CopernicusEoxClient.FilterCatalogByDateRange cases
+        var full = CopernicusEoxClient.FilterCatalogByDateRange(new DateOnly(2017, 1, 1), new DateOnly(2025, 12, 31));
+        Assert(full.Count == 9 && full[0].ReleaseNumber == 2025 && full[^1].ReleaseNumber == 2017,
+            $"Full EOX range mismatch: count={full.Count}.");
+
+        var multi = CopernicusEoxClient.FilterCatalogByDateRange(new DateOnly(2020, 5, 1), new DateOnly(2022, 10, 15));
+        Assert(multi.Count == 3 && multi[0].ReleaseNumber == 2022 && multi[1].ReleaseNumber == 2021 && multi[2].ReleaseNumber == 2020,
+            $"Multi-year EOX range mismatch: {string.Join(",", multi.Select(s => s.ReleaseNumber))}");
+
+        var single = CopernicusEoxClient.FilterCatalogByDateRange(new DateOnly(2021, 1, 1), new DateOnly(2021, 12, 31));
+        Assert(single.Count == 1 && single[0].ReleaseNumber == 2021, $"Single-year EOX filter mismatch: count={single.Count}.");
+
+        var swapped = CopernicusEoxClient.FilterCatalogByDateRange(new DateOnly(2023, 6, 1), new DateOnly(2021, 3, 1));
+        Assert(swapped.Count == 3 && swapped[0].ReleaseNumber == 2023 && swapped[^1].ReleaseNumber == 2021,
+            "Swapped EOX date range must normalize cleanly.");
+
+        var below = CopernicusEoxClient.FilterCatalogByDateRange(new DateOnly(2010, 1, 1), new DateOnly(2016, 12, 31));
+        Assert(below.Count == 1 && below[0].ReleaseNumber == 2017,
+            $"Below-2017 EOX filter must safely clamp to [2017], got {string.Join(",", below.Select(s => s.ReleaseNumber))}");
+
+        var above = CopernicusEoxClient.FilterCatalogByDateRange(new DateOnly(2026, 1, 1), new DateOnly(2028, 12, 31));
+        Assert(above.Count == 1 && above[0].ReleaseNumber == 2025,
+            $"Above-2025 EOX filter must safely clamp to [2025], got {string.Join(",", above.Select(s => s.ReleaseNumber))}");
+
+        // 2. Through ImageryService.SearchScenesAsync(CopernicusCloudless, ...)
+        using var service = new ImageryService(new HttpClient());
+        var svcRange = await service.SearchScenesAsync(
+            ImagerySource.CopernicusCloudless, PublicTestBbox, new DateOnly(2019, 1, 1), new DateOnly(2021, 12, 31), 20.0, 24, CancellationToken.None);
+        Assert(svcRange.Count == 3 && svcRange[0].ReleaseNumber == 2021 && svcRange[^1].ReleaseNumber == 2019,
+            $"ImageryService EOX search ignored date range: {string.Join(",", svcRange.Select(s => s.ReleaseNumber))}");
+
+        var svcAbove = await service.SearchScenesAsync(
+            ImagerySource.CopernicusCloudless, PublicTestBbox, new DateOnly(2026, 1, 1), new DateOnly(2026, 12, 26), 20.0, 24, CancellationToken.None);
+        Assert(svcAbove.Count == 1 && svcAbove[0].ReleaseNumber == 2025,
+            "ImageryService EOX search for 2026 must safely clamp to 2025.");
+    }
+
+    private static void TestCustomDatePickerResolutionAndValidation()
+    {
+        // 1. Valid from SelectedDate (rawText null)
+        Assert(TemporalSelectionPolicy.TryResolveCustomDateRange(
+                new DateTime(2024, 5, 1), null, new DateTime(2024, 10, 15), null,
+                out DateOnly s1, out DateOnly e1, out string? err1) &&
+               s1 == new DateOnly(2024, 5, 1) && e1 == new DateOnly(2024, 10, 15) && err1 is null,
+            $"Valid SelectedDate range failed: {err1}");
+
+        // 2. Valid single-day (start == end)
+        Assert(TemporalSelectionPolicy.TryResolveCustomDateRange(
+                new DateTime(2025, 6, 1), "2025-06-01", new DateTime(2025, 6, 1), "2025-06-01",
+                out DateOnly sEq, out DateOnly eEq, out string? errEq) &&
+               sEq == new DateOnly(2025, 6, 1) && eEq == sEq && errEq is null,
+            $"Same-day custom range should be valid: {errEq}");
+
+        // 3. Typed valid YYYY-MM-DD overrides stale SelectedDate
+        Assert(TemporalSelectionPolicy.TryResolveCustomDateRange(
+                new DateTime(2026, 1, 1), "2023-04-05", new DateTime(2026, 2, 1), "2023-09-20",
+                out DateOnly sTyped, out DateOnly eTyped, out string? errTyped) &&
+               sTyped == new DateOnly(2023, 4, 5) && eTyped == new DateOnly(2023, 9, 20) && errTyped is null,
+            $"Typed text should override stale SelectedDate: {errTyped}");
+
+        // 4. Reject startDate > endDate with clear Chinese error
+        Assert(!TemporalSelectionPolicy.TryResolveCustomDateRange(
+                new DateTime(2025, 10, 1), "2025-10-01", new DateTime(2025, 5, 1), "2025-05-01",
+                out _, out _, out string? errInverted) &&
+               !string.IsNullOrWhiteSpace(errInverted) && errInverted.Contains("不能晚于", StringComparison.Ordinal),
+            $"Inverted custom date range must be rejected with Chinese message, got: {errInverted}");
+
+        // 5. Reject null/empty dates
+        Assert(!TemporalSelectionPolicy.TryResolveCustomDateRange(
+                null, null, new DateTime(2025, 5, 1), "2025-05-01",
+                out _, out _, out string? errNullStart) &&
+               !string.IsNullOrWhiteSpace(errNullStart) && errNullStart.Contains("开始日期", StringComparison.Ordinal),
+            $"Null start date must be rejected, got: {errNullStart}");
+
+        // 6. Cleared textbox (empty string) MUST NOT silently fall back to stale SelectedDate
+        Assert(!TemporalSelectionPolicy.TryResolveCustomDateRange(
+                new DateTime(2025, 1, 1), "   ", new DateTime(2025, 5, 1), "2025-05-01",
+                out _, out _, out string? errCleared) &&
+               !string.IsNullOrWhiteSpace(errCleared) && errCleared.Contains("开始日期", StringComparison.Ordinal),
+            $"Cleared textbox with stale SelectedDate must be rejected, got: {errCleared}");
+
+        // 7. Invalid typed text MUST NOT silently fall back to stale SelectedDate
+        Assert(!TemporalSelectionPolicy.TryResolveCustomDateRange(
+                new DateTime(2025, 1, 1), "2025-01-01", new DateTime(2025, 5, 1), "2025-99-99",
+                out _, out _, out string? errInvalidText) &&
+               !string.IsNullOrWhiteSpace(errInvalidText) && errInvalidText.Contains("格式无效", StringComparison.Ordinal),
+            $"Invalid typed text with stale SelectedDate must be rejected, got: {errInvalidText}");
+    }
+
+    private static async Task TestTemporalAutoMatchUiSyncAndPanelStateAsync()
+    {
+        var today = new DateOnly(2026, 12, 26);
+
+        // 1. Pure policy auto-match state synchronization across all 5 sources
+        TemporalUiSyncState s2Year = TemporalSelectionPolicy.BuildStateForAutoMatchedYear(
+            ImagerySource.Sentinel2L2A, 2021, TemporalRangePreset.Last1Year, null, today.AddYears(-1), today, today);
+        Assert(s2Year.RequiresUiSync && s2Year.Preset == TemporalRangePreset.YearGrowingSeason && s2Year.SelectedYear == 2021 &&
+               s2Year.StartDate == new DateOnly(2021, 5, 1) && s2Year.EndDate == new DateOnly(2021, 10, 15),
+            $"S2 year auto-match sync mismatch: {s2Year}");
+
+        TemporalUiSyncState lsExact = TemporalSelectionPolicy.BuildStateForAutoMatchedExactDate(
+            ImagerySource.LandsatC2L2, new DateOnly(2023, 10, 24), TemporalRangePreset.Last1Year, null, today.AddYears(-1), today, today);
+        Assert(lsExact.RequiresUiSync && lsExact.Preset == TemporalRangePreset.CustomRange &&
+               lsExact.StartDate == new DateOnly(2023, 9, 9) && lsExact.EndDate == new DateOnly(2023, 12, 8),
+            $"Landsat exact-date auto-match sync mismatch: {lsExact}");
+
+        TemporalUiSyncState cdseYear = TemporalSelectionPolicy.BuildStateForAutoMatchedYear(
+            ImagerySource.CopernicusCdse, 2012, TemporalRangePreset.Last30Days, null, today.AddDays(-30), today, today);
+        Assert(cdseYear.RequiresUiSync && cdseYear.Preset == TemporalRangePreset.YearGrowingSeason && cdseYear.SelectedYear == 2015,
+            $"CDSE pre-2015 auto-match should clamp to 2015, got {cdseYear}");
+
+        TemporalUiSyncState eoxLow = TemporalSelectionPolicy.BuildStateForAutoMatchedYear(
+            ImagerySource.CopernicusCloudless, 2014, TemporalRangePreset.YearFull, 2025, new DateOnly(2025, 1, 1), new DateOnly(2025, 12, 31), today);
+        Assert(eoxLow.RequiresUiSync && eoxLow.SelectedYear == 2017 && eoxLow.StartDate == new DateOnly(2017, 1, 1),
+            $"EOX pre-2017 auto-match must clamp to 2017, got {eoxLow}");
+
+        TemporalUiSyncState eoxHigh = TemporalSelectionPolicy.BuildStateForAutoMatchedExactDate(
+            ImagerySource.CopernicusCloudless, new DateOnly(2026, 8, 15), TemporalRangePreset.YearFull, 2021, new DateOnly(2021, 1, 1), new DateOnly(2021, 12, 31), today);
+        Assert(eoxHigh.RequiresUiSync && eoxHigh.SelectedYear == 2025 && eoxHigh.EndDate == new DateOnly(2025, 12, 31),
+            $"EOX post-2025 auto-match must clamp to 2025, got {eoxHigh}");
+
+        // Wayback: narrowed range missing matched year -> must expand to AllArchive (RequiresUiSync=true)
+        TemporalUiSyncState wbExpand = TemporalSelectionPolicy.BuildStateForAutoMatchedYear(
+            ImagerySource.EsriWayback, 2021, TemporalRangePreset.Last30Days, null, today.AddDays(-30), today, today);
+        Assert(wbExpand.RequiresUiSync && wbExpand.Preset == TemporalRangePreset.AllArchive &&
+               wbExpand.StartDate == new DateOnly(2014, 1, 1) && wbExpand.EndDate == today,
+            $"Wayback narrowed range must expand to AllArchive on 2021 auto-match, got {wbExpand}");
+
+        // Wayback: already AllArchive -> keep current range (RequiresUiSync=false)
+        TemporalUiSyncState wbKeep = TemporalSelectionPolicy.BuildStateForAutoMatchedExactDate(
+            ImagerySource.EsriWayback, new DateOnly(2021, 6, 15), TemporalRangePreset.AllArchive, null, new DateOnly(2014, 1, 1), today, today);
+        Assert(!wbKeep.RequiresUiSync && wbKeep.Preset == TemporalRangePreset.AllArchive,
+            $"Wayback AllArchive covering matched date should not needlessly resync, got {wbKeep}");
+
+        // 2. Real ImageryPanelControl Scheme A UI behavior & synchronization
+        int httpCalls = 0;
+        const string wbConfigJson = """
+        {
+          "100": {
+            "itemTitle": "World Imagery (Wayback 2026-12-10)",
+            "itemURL": "https://wayback.maptiles.arcgis.com/arcgis/rest/services/World_Imagery/WMTS/1.0.0/default028mm/MapServer/tile/100/{level}/{row}/{col}"
+          },
+          "200": {
+            "itemTitle": "World Imagery (Wayback 2021-08-04)",
+            "itemURL": "https://wayback.maptiles.arcgis.com/arcgis/rest/services/World_Imagery/WMTS/1.0.0/default028mm/MapServer/tile/200/{level}/{row}/{col}"
+          }
+        }
+        """;
+        byte[] miniTileRgb = new byte[256 * 256 * 3];
+        Array.Fill(miniTileRgb, (byte)100);
+        byte[] miniTilePng = PurePngEncoder.EncodeRgb24(miniTileRgb, 256, 256);
+
+        using var mockHttp = new HttpClient(new StubHttpMessageHandler((req, _) =>
+        {
+            Interlocked.Increment(ref httpCalls);
+            string url = req.RequestUri!.AbsoluteUri;
+            if (url == EsriWaybackClient.ConfigEndpoint)
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(wbConfigJson, Encoding.UTF8, "application/json"),
+                });
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(miniTilePng),
+            });
+        }));
+
+        using var service = new ImageryService(mockHttp);
+        var mapCtx = new MockMapPluginContext
+        {
+            Snapshot = JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+            {
+                ["layer.name"] = "2021年_测试矢量",
+            }),
+        };
+
+        using var panel = new ImageryPanelControl(mapCtx, service, inlineUiDispatchForTest: true);
+
+        // Default startup: Wayback + AllArchive, standard panel visible, year/custom/eox hidden
+        Assert(panel.SelectedSourceForTest == ImagerySource.EsriWayback, "Default source must be EsriWayback.");
+        Assert(panel.IsStandardTemporalVisibleForTest && !panel.IsEoxYearPanelVisibleForTest, "Standard temporal panel should be visible for Wayback.");
+        Assert(panel.SelectedTemporalPresetForTest == TemporalRangePreset.AllArchive, "Wayback default preset must be AllArchive.");
+        Assert(!panel.IsYearComboVisibleForTest && !panel.IsCustomDatePanelVisibleForTest, "Year and custom panels must start hidden.");
+        Assert(panel.AvailableYearsForTest[^1] == 2014, "Wayback year list min must be 2014.");
+
+        // Preset -> YearGrowingSeason shows year combo only
+        panel.SelectTemporalPresetForTest(TemporalRangePreset.YearGrowingSeason);
+        Assert(panel.IsYearComboVisibleForTest && !panel.IsCustomDatePanelVisibleForTest, "YearGrowingSeason must show year combo and hide custom panel.");
+        panel.SelectYearForTest(2021);
+        Assert(panel.TryResolveActiveDateRangeForTest(today, out DateOnly gsS, out DateOnly gsE, out _) &&
+               gsS == new DateOnly(2021, 5, 1) && gsE == new DateOnly(2021, 10, 15),
+            $"Panel growing season resolution mismatch: {gsS}..{gsE}");
+
+        // Preset -> CustomRange expands custom pickers; inverted dates abort query BEFORE HTTP with Chinese error
+        panel.SelectTemporalPresetForTest(TemporalRangePreset.CustomRange);
+        Assert(!panel.IsYearComboVisibleForTest && panel.IsCustomDatePanelVisibleForTest, "CustomRange must show custom date pickers and hide year combo.");
+        panel.SetCustomDatesForTest(new DateTime(2025, 10, 1), new DateTime(2025, 5, 1));
+        Assert(!panel.TryResolveActiveDateRangeForTest(today, out _, out _, out string? panelDateErr) &&
+               !string.IsNullOrWhiteSpace(panelDateErr) && panelDateErr.Contains("不能晚于", StringComparison.Ordinal),
+            $"Panel must reject start > end: {panelDateErr}");
+
+        int callsBeforeInvalid = Volatile.Read(ref httpCalls);
+        var (invalidFound, _) = await panel.ExecuteSearchAndSyncForTestAsync(PublicTestBbox, isAutoFollow: false, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert(invalidFound.Count == 0 && Volatile.Read(ref httpCalls) == callsBeforeInvalid, "Invalid custom range must abort BEFORE calling ImageryService/HTTP.");
+        Assert(panel.StatusTextForTest.Contains("不能晚于", StringComparison.Ordinal),
+            $"Expected Chinese start>end status error, got: {panel.StatusTextForTest}");
+
+        // Switch to EOX -> hides standard temporal panel, shows target-year dropdown (2025..2017), changing year updates active scene & overlay immediately
+        panel.SelectSourceForTest(ImagerySource.CopernicusCloudless);
+        Assert(!panel.IsStandardTemporalVisibleForTest && panel.IsEoxYearPanelVisibleForTest, "EOX must hide standard temporal panel and show target year row.");
+        Assert(panel.EoxYearsForTest.Count == 9 && panel.EoxYearsForTest[0] == 2025 && panel.EoxYearsForTest[^1] == 2017, "EOX years must be 2025..2017.");
+        panel.SelectEoxYearForTest(2021);
+        Assert(panel.SelectedEoxYearForTest == 2021, "EOX year selection failed.");
+        Assert(panel.LoadedScenesForTest.Count == 1 && panel.LoadedScenesForTest[0].ReleaseNumber == 2021,
+            "Switching EOX year dropdown must immediately update active EOX scene.");
+        Assert(panel.HasMainMapRenderableContent, "Switching EOX year dropdown must activate main-map streaming overlay.");
+
+        // Switch to Sentinel-2 & Landsat -> archive year bounds update & auto-match sync updates UI controls
+        panel.SelectSourceForTest(ImagerySource.Sentinel2L2A);
+        Assert(panel.AvailableYearsForTest[^1] == 2015 && panel.SelectedTemporalPresetForTest == TemporalRangePreset.Last1Year,
+            "S2 switch must populate 2015+ years and reset preset to Last1Year.");
+        panel.ApplyTemporalSyncForTest(s2Year, today);
+        Assert(panel.SelectedTemporalPresetForTest == TemporalRangePreset.YearGrowingSeason &&
+               panel.IsYearComboVisibleForTest && panel.SelectedYearForTest == 2021,
+            "Applying S2 year auto-match sync must switch panel to YearGrowingSeason + 2021.");
+
+        panel.SelectSourceForTest(ImagerySource.LandsatC2L2);
+        Assert(panel.AvailableYearsForTest[^1] == 1984, "Landsat year list min must be 1984.");
+        panel.ApplyTemporalSyncForTest(lsExact, today);
+        Assert(panel.SelectedTemporalPresetForTest == TemporalRangePreset.CustomRange &&
+               panel.IsCustomDatePanelVisibleForTest &&
+               panel.CustomStartSelectedDateForTest == new DateTime(2023, 9, 9) &&
+               panel.CustomEndSelectedDateForTest == new DateTime(2023, 12, 8) &&
+               panel.TryResolveActiveDateRangeForTest(today, out DateOnly syncedS, out DateOnly syncedE, out _) &&
+               syncedS == new DateOnly(2023, 9, 9) && syncedE == new DateOnly(2023, 12, 8),
+            $"Applying Landsat exact-date auto-match sync must expand CustomRange with ±45d dates (start={panel.CustomStartSelectedDateForTest}, end={panel.CustomEndSelectedDateForTest}, textStart='{panel.CustomStartTextForTest}', textEnd='{panel.CustomEndTextForTest}').");
+
+        // Wayback narrowed to Last30Days + auto-matched 2021 layer -> expands UI to AllArchive and loads 2021 release (never stuck on stale narrowed scenes)
+        panel.SelectSourceForTest(ImagerySource.EsriWayback);
+        panel.SelectTemporalPresetForTest(TemporalRangePreset.Last30Days);
+        var (wbFound, _) = await panel.ExecuteSearchAndSyncForTestAsync(PublicTestBbox, isAutoFollow: true, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert(panel.SelectedTemporalPresetForTest == TemporalRangePreset.AllArchive,
+            $"Wayback auto-match for 2021 layer must expand UI preset to AllArchive, got {panel.SelectedTemporalPresetForTest}.");
+        Assert(wbFound.Any(s => s.ReleaseNumber == 200 && s.AcquiredUtc.Year == 2021) &&
+               panel.LoadedScenesForTest.Any(s => s.ReleaseNumber == 200 && s.AcquiredUtc.Year == 2021),
+            "Wayback auto-match must re-query expanded range and include 2021 release.");
+
+        // Wayback stuck on invalid CustomRange + layer-year follow -> must resync to AllArchive cleanly
+        panel.SelectSourceForTest(ImagerySource.EsriWayback);
+        panel.SelectTemporalPresetForTest(TemporalRangePreset.CustomRange);
+        panel.SetCustomDatesForTest(new DateTime(2025, 10, 1), new DateTime(2025, 5, 1));
+        Assert(!panel.TryResolveActiveDateRangeForTest(today, out _, out _, out _),
+            "Invalid inverted custom range on Wayback must fail validation before layer-year sync.");
+        panel.SyncTemporalForLayerYearOnUi(2021, today);
+        Assert(panel.SelectedTemporalPresetForTest == TemporalRangePreset.AllArchive && !panel.IsCustomDatePanelVisibleForTest,
+            $"Layer-year follow from invalid Wayback CustomRange must resync to AllArchive, got {panel.SelectedTemporalPresetForTest}.");
+        Assert(panel.TryResolveActiveDateRangeForTest(today, out DateOnly wbRecS, out DateOnly wbRecE, out _) &&
+               wbRecS == new DateOnly(2014, 1, 1) && wbRecE == today,
+            $"Recovered Wayback range after layer-year sync mismatch: {wbRecS}..{wbRecE}");
+
+        // EOX auto-match on pre-2017 layer clamps target year dropdown & returned scene to 2017
+        mapCtx.Snapshot = JsonSerializer.SerializeToElement(new Dictionary<string, object?> { ["layer.name"] = "2014年_历史矢量" });
+        panel.SelectSourceForTest(ImagerySource.CopernicusCloudless);
+        var (eoxClampedFound, _) = await panel.ExecuteSearchAndSyncForTestAsync(PublicTestBbox, isAutoFollow: true, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert(panel.SelectedEoxYearForTest == 2017 && eoxClampedFound.Count == 1 && eoxClampedFound[0].ReleaseNumber == 2017,
+            $"EOX auto-match on 2014 layer must clamp dropdown and scene to 2017, got year={panel.SelectedEoxYearForTest}, count={eoxClampedFound.Count}.");
+    }
+
+    private static void TestCdseManifestCleanupAndLegacyCompat(string outDir)
+    {
+        // 1. Guidance message points to panel private file + env vars, NOT plaintext host plugin settings
+        string guidance = CdseNotConfiguredException.DefaultGuidanceMessage;
+        Assert(guidance.Contains("cdse_credentials.json", StringComparison.Ordinal) &&
+               guidance.Contains("CDSE_CLIENT_ID", StringComparison.Ordinal) &&
+               guidance.Contains("CDSE_CLIENT_SECRET", StringComparison.Ordinal),
+            $"CDSE guidance message should reference private file & env vars: {guidance}");
+        Assert(!guidance.Contains("插件设置", StringComparison.Ordinal),
+            $"CDSE guidance message should not direct users to plaintext host settings: {guidance}");
+
+        // 2. Legacy host snapshot containing setting.cdse_client_secret / setting.cdse_client_id does NOT crash & resolves cleanly
+        const string legacySecret = "LEGACY_HOST_SECRET_XYZ123";
+        JsonElement legacySnap = JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+        {
+            ["setting.default_source"] = "哥白尼 CDSE (官方 S2 · 密钥)",
+            ["setting.cdse_client_id"] = "legacy-client-id",
+            ["setting.cdse_client_secret"] = legacySecret,
+        });
+        PluginSettings legacySettings = PluginSettings.FromSnapshot(legacySnap);
+        Assert(legacySettings.CdseClientId == "legacy-client-id" && legacySettings.CdseClientSecret == legacySecret,
+            "Legacy snapshot CDSE fields must parse without crashing.");
+
+        string emptyCredFile = Path.Combine(outDir, "cdse_legacy_compat", CdseCredentialStore.PrivateFileName);
+        CdseCredentialStore.ClearPrivateFile(emptyCredFile);
+        CdseCredentialResolution resLegacy = CdseCredentialStore.Resolve(emptyCredFile, legacySettings, _ => null);
+        Assert(resLegacy.Credentials.IsConfigured && resLegacy.Credentials.ClientId == "legacy-client-id",
+            "Legacy CDSE credentials should remain backward-compatible when private file is absent.");
+
+        string sanitized = CopernicusCdseClient.SanitizeSensitiveText($"Error: {legacySecret}", legacySettings.CdseClientSecret);
+        Assert(!sanitized.Contains(legacySecret, StringComparison.Ordinal) && sanitized.Contains("[REDACTED]", StringComparison.Ordinal),
+            "Legacy CDSE secret must still be redacted from diagnostics.");
+
+        // 3. Built plugin.json manifest check (when copied alongside build output)
+        string? manifestPath = TryFindBuiltManifestPath();
+        if (manifestPath is not null)
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(manifestPath, Encoding.UTF8));
+            JsonElement root = doc.RootElement;
+            Assert(root.TryGetProperty("version", out JsonElement verEl) && verEl.GetString() == "0.0.9",
+                $"Expected built plugin.json version 0.0.9, got {verEl}.");
+            Assert(root.TryGetProperty("author", out JsonElement authorEl) && authorEl.GetString() == "aduhappy",
+                $"Expected built plugin.json author 'aduhappy', got {authorEl}.");
+
+            JsonElement settingsArr = root.GetProperty("contributes").GetProperty("settings");
+            foreach (JsonElement item in settingsArr.EnumerateArray())
+            {
+                string? bind = item.TryGetProperty("bind", out JsonElement b) ? b.GetString() : null;
+                Assert(!string.Equals(bind, "cdse_client_secret", StringComparison.Ordinal) &&
+                       !string.Equals(bind, "cdse_client_id", StringComparison.Ordinal),
+                    $"Plaintext CDSE setting '{bind}' must not appear in plugin.json contributes.settings.");
+            }
+        }
+    }
+
+    private static void TestStaleAsyncQueryDoesNotOverwriteNewerSourceOrYear()
+    {
+        TaskCompletionSource<bool>? hold = null;
+        ManualResetEventSlim? started = null;
+        string? capturedRange = null;
+
+        using var mockHttp = new HttpClient(new StubHttpMessageHandler(async (req, ct) =>
+        {
+            if (req.Method == HttpMethod.Post && req.Content is not null)
+            {
+                string body = await req.Content.ReadAsStringAsync(ct);
+                string dt = JsonDocument.Parse(body).RootElement.GetProperty("datetime").GetString() ?? string.Empty;
+                Volatile.Write(ref capturedRange, dt);
+                started?.Set();
+                if (hold is not null)
+                {
+                    await hold.Task.WaitAsync(ct);
+                }
+
+                const string stacResp = """{"features":[{"id":"S2A_20210615_TEST","properties":{"datetime":"2021-06-15T12:00:00Z","eo:cloud_cover":3.2}}]}""";
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(stacResp, Encoding.UTF8, "application/json"),
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{}", Encoding.UTF8, "application/json"),
+            };
+        }));
+
+        using var service = new ImageryService(mockHttp);
+        var mapCtx = new MockMapPluginContext
+        {
+            Snapshot = JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+            {
+                ["layer.name"] = "2021年果园",
+            }),
+        };
+
+        using var panel = new ImageryPanelControl(mapCtx, service, inlineUiDispatchForTest: true);
+
+        // 1. Cross-source switch during delayed Sentinel-2 2021 query: switching to EOX 2018 must NOT be overwritten
+        panel.SelectSourceForTest(ImagerySource.Sentinel2L2A);
+        hold = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var started1 = new ManualResetEventSlim(false);
+        started = started1;
+        Volatile.Write(ref capturedRange, null);
+
+        Task<(IReadOnlyList<ImageryScene> Found, string DateMatchNote)> pendingCrossSource =
+            panel.ExecuteSearchAndSyncForTestAsync(PublicTestBbox, isAutoFollow: true, CancellationToken.None);
+
+        Assert(started1.Wait(TimeSpan.FromSeconds(5)), "Delayed S2 cross-source HTTP request did not start.");
+        string sentRange1 = Volatile.Read(ref capturedRange) ?? string.Empty;
+        Assert(sentRange1.StartsWith("2021-05-01", StringComparison.Ordinal), $"Expected 2021 growing-season STAC request, got {sentRange1}.");
+
+        panel.SelectSourceForTest(ImagerySource.CopernicusCloudless);
+        panel.SelectEoxYearForTest(2018);
+        Assert(panel.SelectedSourceForTest == ImagerySource.CopernicusCloudless &&
+               panel.SelectedEoxYearForTest == 2018 &&
+               panel.SelectedSceneForTest?.ReleaseNumber == 2018,
+            "EOX 2018 selection should be active before stale S2 response arrives.");
+
+        hold.SetResult(true);
+        Assert(pendingCrossSource.Wait(TimeSpan.FromSeconds(5)), "Stale cross-source S2 task did not finish.");
+        var (staleCrossFound, _) = pendingCrossSource.Result;
+        Assert(staleCrossFound.Count == 0, "Stale S2 response after cross-source switch must be discarded.");
+        Assert(panel.SelectedSourceForTest == ImagerySource.CopernicusCloudless && panel.SelectedEoxYearForTest == 2018,
+            $"UI drifted after stale S2 response: source={panel.SelectedSourceForTest}, eoxYear={panel.SelectedEoxYearForTest}.");
+        Assert(panel.SelectedSceneForTest?.Source == ImagerySource.CopernicusCloudless &&
+               panel.SelectedSceneForTest?.ReleaseNumber == 2018,
+            $"EOX 2018 scene was overwritten by stale S2 response: {panel.SelectedSceneForTest?.Source}/{panel.SelectedSceneForTest?.Id}.");
+
+        // 2. Same-source year switch during delayed Sentinel-2 2021 query: switching to 2023 must NOT be overwritten by 2021 scene
+        panel.SelectSourceForTest(ImagerySource.Sentinel2L2A);
+        hold = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var started2 = new ManualResetEventSlim(false);
+        started = started2;
+        Volatile.Write(ref capturedRange, null);
+
+        Task<(IReadOnlyList<ImageryScene> Found, string DateMatchNote)> pendingSameSource =
+            panel.ExecuteSearchAndSyncForTestAsync(PublicTestBbox, isAutoFollow: true, CancellationToken.None);
+
+        Assert(started2.Wait(TimeSpan.FromSeconds(5)), "Delayed S2 same-source HTTP request did not start.");
+        string sentRange2 = Volatile.Read(ref capturedRange) ?? string.Empty;
+        Assert(sentRange2.StartsWith("2021-05-01", StringComparison.Ordinal), $"Expected second 2021 STAC request, got {sentRange2}.");
+
+        panel.SelectYearForTest(2023);
+        Assert(panel.SelectedYearForTest == 2023, "Year dropdown should switch to 2023 while S2 2021 query is in-flight.");
+
+        hold.SetResult(true);
+        Assert(pendingSameSource.Wait(TimeSpan.FromSeconds(5)), "Stale same-source S2 task did not finish.");
+        var (staleYearFound, _) = pendingSameSource.Result;
+        Assert(staleYearFound.Count == 0, "Stale S2 2021 response after switching year to 2023 must be discarded.");
+        Assert(panel.SelectedSourceForTest == ImagerySource.Sentinel2L2A &&
+               panel.SelectedTemporalPresetForTest == TemporalRangePreset.YearGrowingSeason &&
+               panel.SelectedYearForTest == 2023,
+            $"UI drifted after stale same-source response: preset={panel.SelectedTemporalPresetForTest}, year={panel.SelectedYearForTest}.");
+        Assert(panel.LoadedScenesForTest.Count == 0 && panel.SelectedSceneForTest is null,
+            $"Stale S2 2021 scene overwrote newer 2023 selection: {panel.SelectedSceneForTest?.Id}.");
+    }
+
+    private static async Task TestWaybackLockedReleaseFilterExclusionAutoUnlocksConsistentlyAsync()
+    {
+        const string wbConfigJson = """
+        {
+          "101": {
+            "itemTitle": "World Imagery (Wayback 2021-06-15)",
+            "itemURL": "https://wayback.maptiles.arcgis.com/arcgis/rest/services/World_Imagery/WMTS/1.0.0/default028mm/MapServer/tile/101/{level}/{row}/{col}"
+          },
+          "104": {
+            "itemTitle": "World Imagery (Wayback 2024-08-08)",
+            "itemURL": "https://wayback.maptiles.arcgis.com/arcgis/rest/services/World_Imagery/WMTS/1.0.0/default028mm/MapServer/tile/104/{level}/{row}/{col}"
+          }
+        }
+        """;
+
+        using var mockHttp = new HttpClient(new StubHttpMessageHandler((req, _) =>
+        {
+            Assert(req.RequestUri!.AbsoluteUri == EsriWaybackClient.ConfigEndpoint, $"Unexpected URL: {req.RequestUri}");
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(wbConfigJson, Encoding.UTF8, "application/json"),
+            });
+        }));
+
+        using var service = new ImageryService(mockHttp);
+        var mapCtx = new MockMapPluginContext();
+        using var panel = new ImageryPanelControl(mapCtx, service, inlineUiDispatchForTest: true);
+
+        panel.SelectSourceForTest(ImagerySource.EsriWayback);
+        var (allFound, _) = await panel.ExecuteSearchAndSyncForTestAsync(PublicTestBbox, isAutoFollow: false, CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(5));
+        Assert(allFound.Count == 2 && panel.SelectedSceneForTest?.ReleaseNumber == 104,
+            $"Expected #104 initially selected, got {panel.SelectedSceneForTest?.ReleaseNumber}.");
+
+        // Lock #104
+        panel.SetWaybackLockCheckedForTest(true);
+        Assert(panel.IsWaybackLockedCheckedForTest && panel.LockedWaybackReleaseForTest == 104,
+            "Lock checkbox and internal release ID must both reflect #104.");
+
+        // Positive control: filter to 2024 (includes #104) -> stays locked on #104
+        panel.SelectTemporalPresetForTest(TemporalRangePreset.YearFull);
+        panel.SelectYearForTest(2024);
+        await panel.ExecuteSearchAndSyncForTestAsync(PublicTestBbox, isAutoFollow: false, CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(5));
+        Assert(panel.IsWaybackLockedCheckedForTest && panel.LockedWaybackReleaseForTest == 104 &&
+               panel.SelectedSceneForTest?.ReleaseNumber == 104,
+            "Filtering to 2024 should keep #104 locked and selected.");
+
+        // Conflict case: filter to 2021 (excludes #104) -> MUST auto-unlock cleanly and sync scene + lock state
+        panel.SelectYearForTest(2021);
+        await panel.ExecuteSearchAndSyncForTestAsync(PublicTestBbox, isAutoFollow: false, CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(5));
+        Assert(panel.SelectedSceneForTest?.ReleaseNumber == 101,
+            $"Expected #101 selected under 2021 filter, got {panel.SelectedSceneForTest?.ReleaseNumber}.");
+        Assert(!panel.IsWaybackLockedCheckedForTest && panel.LockedWaybackReleaseForTest is null,
+            $"Excluded locked release #104 must auto-unlock (checked={panel.IsWaybackLockedCheckedForTest}, locked={panel.LockedWaybackReleaseForTest}).");
+        Assert(panel.StatusTextForTest.Contains("#104", StringComparison.Ordinal) &&
+               panel.StatusTextForTest.Contains("解除锁定", StringComparison.Ordinal),
+            $"Expected clear unlock status feedback, got: {panel.StatusTextForTest}");
+
+        // Subsequent auto-follow remains consistent (still unlocked, still showing #101)
+        await panel.ExecuteSearchAndSyncForTestAsync(PublicTestBbox, isAutoFollow: true, CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(5));
+        Assert(!panel.IsWaybackLockedCheckedForTest && panel.LockedWaybackReleaseForTest is null &&
+               panel.SelectedSceneForTest?.ReleaseNumber == 101,
+            $"Subsequent auto-follow drifted lock/scene state (checked={panel.IsWaybackLockedCheckedForTest}, locked={panel.LockedWaybackReleaseForTest}, scene={panel.SelectedSceneForTest?.ReleaseNumber}).");
+    }
+
+    private static async Task TestInvalidKeyboardDateValidationErrorBlocksRevertedQueryAndRecoversAsync()
+    {
+        int httpCalls = 0;
+        using var mockHttp = new HttpClient(new StubHttpMessageHandler((_, _) =>
+        {
+            Interlocked.Increment(ref httpCalls);
+            const string stacResp = """{"features":[{"id":"LC09_20210615","properties":{"datetime":"2021-06-15T12:00:00Z","eo:cloud_cover":2.0}}]}""";
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(stacResp, Encoding.UTF8, "application/json"),
+            });
+        }));
+
+        using var service = new ImageryService(mockHttp);
+        var mapCtx = new MockMapPluginContext();
+        using var panel = new ImageryPanelControl(mapCtx, service, inlineUiDispatchForTest: true);
+
+        var today = new DateOnly(2026, 12, 26);
+        panel.SelectSourceForTest(ImagerySource.LandsatC2L2);
+        panel.SelectTemporalPresetForTest(TemporalRangePreset.CustomRange);
+        panel.SetMatchAttrDateCheckedForTest(false);
+        // Apply minimal pure-Avalonia templates (PART_TextBox + PART_Calendar, zero third-party/Fluent packages) to exercise template TextBox revert & edit behavior
+        TextBox? startTemplateBox = null;
+        TextBox? endTemplateBox = null;
+        CalendarDatePicker startPicker = panel.CustomStartDatePickerForTest;
+        CalendarDatePicker endPicker = panel.CustomEndDatePickerForTest;
+        startPicker.Template = new FuncControlTemplate<CalendarDatePicker>((_, scope) =>
+        {
+            startTemplateBox = new TextBox { Name = "PART_TextBox" };
+            var cal = new Avalonia.Controls.Calendar { Name = "PART_Calendar" };
+            scope.Register("PART_TextBox", startTemplateBox);
+            scope.Register("PART_Calendar", cal);
+            return new StackPanel { Children = { startTemplateBox, cal } };
+        });
+        endPicker.Template = new FuncControlTemplate<CalendarDatePicker>((_, scope) =>
+        {
+            endTemplateBox = new TextBox { Name = "PART_TextBox" };
+            var cal = new Avalonia.Controls.Calendar { Name = "PART_Calendar" };
+            scope.Register("PART_TextBox", endTemplateBox);
+            scope.Register("PART_Calendar", cal);
+            return new StackPanel { Children = { endTemplateBox, cal } };
+        });
+        startPicker.ApplyTemplate();
+        endPicker.ApplyTemplate();
+        Assert(startTemplateBox is not null && endTemplateBox is not null, "Template PART_TextBox should be applied.");
+
+        panel.SetCustomDatesForTest(new DateTime(2020, 4, 1), new DateTime(2022, 7, 1));
+        startTemplateBox!.Text = "2020-04-01";
+        endTemplateBox!.Text = "2022-07-01";
+        Assert(panel.TryResolveActiveDateRangeForTest(today, out DateOnly s0, out DateOnly e0, out _) &&
+               s0 == new DateOnly(2020, 4, 1) && e0 == new DateOnly(2022, 7, 1),
+            "Baseline custom dates should resolve cleanly.");
+
+        // Invoke real CalendarDatePicker.OnDateValidationError + synchronous PART_TextBox revert to "2020-04-01" (matching Fluent template behavior on "2022-02-31" + Enter)
+        MethodInfo? onValidationError = typeof(CalendarDatePicker).GetMethod(
+            "OnDateValidationError",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert(onValidationError is not null, "CalendarDatePicker.OnDateValidationError method not found.");
+
+        startTemplateBox!.Text = "2022-02-31";
+        onValidationError!.Invoke(
+            startPicker,
+            [new CalendarDatePickerDateValidationErrorEventArgs(new FormatException("Invalid date"), "2022-02-31")]);
+        startTemplateBox.Text = "2020-04-01"; // Simulate Fluent reverting PART_TextBox.Text to previous SelectedDate right after DateValidationError
+
+        Assert(panel.CustomStartInvalidTextForTest == "2022-02-31",
+            $"Expected preserved invalid text '2022-02-31' after revert, got '{panel.CustomStartInvalidTextForTest}'.");
+        Assert(!panel.TryResolveActiveDateRangeForTest(today, out _, out _, out string? startErr) &&
+               !string.IsNullOrWhiteSpace(startErr) &&
+               startErr.Contains("2022-02-31", StringComparison.Ordinal) &&
+               startErr.Contains("格式无效", StringComparison.Ordinal),
+            $"Expected Chinese invalid-date error referencing 2022-02-31, got: {startErr}");
+
+        int callsBeforeInvalid = Volatile.Read(ref httpCalls);
+        var (blockedScenes, _) = await panel.ExecuteSearchAndSyncForTestAsync(PublicTestBbox, isAutoFollow: false, CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(5));
+        Assert(blockedScenes.Count == 0 && Volatile.Read(ref httpCalls) == callsBeforeInvalid,
+            "Query must be blocked with 0 HTTP calls when CalendarDatePicker reported DateValidationError and reverted to old value.");
+        Assert(panel.StatusTextForTest.Contains("2022-02-31", StringComparison.Ordinal),
+            $"Status bar must display invalid date error, got: {panel.StatusTextForTest}");
+
+        // Recovery 1: entering/selecting a valid date clears error state and allows query
+        startPicker.SelectedDate = new DateTime(2021, 5, 1);
+        startTemplateBox.Text = "2021-05-01";
+        Assert(panel.CustomStartInvalidTextForTest is null,
+            $"Selecting a valid date must clear invalid state, got '{panel.CustomStartInvalidTextForTest}'.");
+        Assert(panel.TryResolveActiveDateRangeForTest(today, out DateOnly recoveredS, out DateOnly recoveredE, out string? recErr) &&
+               recoveredS == new DateOnly(2021, 5, 1) && recoveredE == new DateOnly(2022, 7, 1) && recErr is null,
+            $"Expected recovered range 2021-05-01..2022-07-01, got {recoveredS}..{recoveredE} err={recErr}");
+
+        var (recoveredScenes, _) = await panel.ExecuteSearchAndSyncForTestAsync(PublicTestBbox, isAutoFollow: false, CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(5));
+        Assert(recoveredScenes.Count > 0 && Volatile.Read(ref httpCalls) == callsBeforeInvalid + 1,
+            "Query should succeed after recovering with a valid date.");
+
+        // Recovery 2: end picker validation error blocks query, and switching away from CustomRange clears error state
+        endTemplateBox!.Text = "2023-02-30";
+        onValidationError.Invoke(
+            endPicker,
+            [new CalendarDatePickerDateValidationErrorEventArgs(new FormatException("Invalid date"), "2023-02-30")]);
+        endTemplateBox.Text = "2022-07-01";
+        Assert(panel.CustomEndInvalidTextForTest == "2023-02-30",
+            $"End picker invalid text was not preserved after revert: '{panel.CustomEndInvalidTextForTest}'.");
+        Assert(!panel.TryResolveActiveDateRangeForTest(today, out _, out _, out string? endErr) &&
+               !string.IsNullOrWhiteSpace(endErr) && endErr.Contains("2023-02-30", StringComparison.Ordinal),
+            $"End picker invalid date must fail resolution after revert: {endErr}");
+
+        panel.SelectTemporalPresetForTest(TemporalRangePreset.Last1Year);
+        Assert(panel.CustomEndInvalidTextForTest is null &&
+               panel.TryResolveActiveDateRangeForTest(today, out _, out _, out _),
+            "Switching away from CustomRange must clear invalid date state.");
+    }
+
+    private static async Task TestUnconfiguredCdseReportsInvalidCustomDateBeforeMissingCredsAsync(string outDir)
+    {
+        string? origId = Environment.GetEnvironmentVariable("CDSE_CLIENT_ID");
+        string? origSecret = Environment.GetEnvironmentVariable("CDSE_CLIENT_SECRET");
+        string emptyDataDir = Path.Combine(outDir, "cdse_unconfigured_date_order_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(emptyDataDir);
+
+        try
+        {
+            Environment.SetEnvironmentVariable("CDSE_CLIENT_ID", null);
+            Environment.SetEnvironmentVariable("CDSE_CLIENT_SECRET", null);
+
+            int httpCalls = 0;
+            using var mockHttp = new HttpClient(new StubHttpMessageHandler((_, _) =>
+            {
+                Interlocked.Increment(ref httpCalls);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+            }));
+            using var service = new ImageryService(mockHttp);
+            var mapCtx = new MockMapPluginContext
+            {
+                Paths = new PluginPaths(emptyDataDir, emptyDataDir, emptyDataDir),
+            };
+            using var panel = new ImageryPanelControl(mapCtx, service, inlineUiDispatchForTest: true);
+
+            panel.SelectSourceForTest(ImagerySource.CopernicusCdse);
+            panel.SelectTemporalPresetForTest(TemporalRangePreset.CustomRange);
+            Assert(!service.GetCdseCredentials().IsConfigured, "Test precondition failed: CDSE should be unconfigured.");
+
+            // 1. Inverted dates (start > end) MUST report Chinese date error, NOT missing credentials guidance
+            panel.SetCustomDatesForTest(new DateTime(2022, 7, 1), new DateTime(2022, 6, 1));
+            var (invFound, _) = await panel.ExecuteSearchAndSyncForTestAsync(PublicTestBbox, isAutoFollow: false, CancellationToken.None)
+                .WaitAsync(TimeSpan.FromSeconds(5));
+            Assert(invFound.Count == 0 && Volatile.Read(ref httpCalls) == 0, "Inverted CDSE dates must abort without HTTP.");
+            Assert(panel.StatusTextForTest.Contains("不能晚于", StringComparison.Ordinal),
+                $"Expected Chinese start>end date error BEFORE missing-credentials guidance, got: {panel.StatusTextForTest}");
+
+            // 2. Missing start date MUST report Chinese date error, NOT missing credentials guidance
+            panel.SetCustomDatesForTest(null, new DateTime(2022, 7, 1));
+            var (nullFound, _) = await panel.ExecuteSearchAndSyncForTestAsync(PublicTestBbox, isAutoFollow: false, CancellationToken.None)
+                .WaitAsync(TimeSpan.FromSeconds(5));
+            Assert(nullFound.Count == 0 && Volatile.Read(ref httpCalls) == 0, "Null CDSE start date must abort without HTTP.");
+            Assert(panel.StatusTextForTest.Contains("开始日期", StringComparison.Ordinal),
+                $"Expected missing start-date error BEFORE missing-credentials guidance, got: {panel.StatusTextForTest}");
+
+            // 3. Valid custom dates on unconfigured CDSE now proceed to missing credentials guidance
+            panel.SetCustomDatesForTest(new DateTime(2022, 6, 1), new DateTime(2022, 7, 1));
+            var (validFound, _) = await panel.ExecuteSearchAndSyncForTestAsync(PublicTestBbox, isAutoFollow: false, CancellationToken.None)
+                .WaitAsync(TimeSpan.FromSeconds(5));
+            Assert(validFound.Count == 0 && Volatile.Read(ref httpCalls) == 0, "Unconfigured CDSE with valid dates must abort before HTTP.");
+            Assert(panel.StatusTextForTest.Contains("cdse_credentials.json", StringComparison.Ordinal),
+                $"Expected CDSE missing-credentials guidance once dates are valid, got: {panel.StatusTextForTest}");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("CDSE_CLIENT_ID", origId);
+            Environment.SetEnvironmentVariable("CDSE_CLIENT_SECRET", origSecret);
+        }
+    }
+
+    private static async Task TestCdseAuthErrorCross200CharBoundaryRedactionAsync()
+    {
+        string secret = Guid.NewGuid().ToString("N");
+        string prefix12 = secret[..12];
+        var creds = new CdseCredentials("cdse-test-client", secret);
+
+        // 1. End-to-end ValidateCdseCredentialsAsync: secret starts early (~29) AND straddling 200-char boundary (~179)
+        foreach (int pad in new[] { 0, 150 })
+        {
+            string body = JsonSerializer.Serialize(new
+            {
+                error = new string('x', pad),
+                client_secret = secret,
+            });
+            using var http = new HttpClient(new StubHttpMessageHandler((_, _) =>
+                Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest)
+                {
+                    Content = new StringContent(body, Encoding.UTF8, "application/json"),
+                })));
+            using var svc = new ImageryService(http);
+
+            var (ok, msg) = await svc.ValidateCdseCredentialsAsync(creds, CancellationToken.None);
+            Assert(!ok, $"Expected auth failure for pad={pad}.");
+            Assert(!msg.Contains(secret, StringComparison.Ordinal) && !msg.Contains(prefix12, StringComparison.Ordinal),
+                $"Secret leaked in CDSE auth error (pad={pad}, secretIdx={body.IndexOf(secret, StringComparison.Ordinal)}): {msg}");
+        }
+
+        // 2. Secret embedded inside allowlisted error_description straddling char 200 (pad=165 shows full [REDACTED]; pad=180 straddles cap with zero prefix leak)
+        foreach (int descPad in new[] { 165, 180 })
+        {
+            string body = JsonSerializer.Serialize(new
+            {
+                error = "invalid_client",
+                error_description = new string('x', descPad) + secret,
+            });
+            using var http = new HttpClient(new StubHttpMessageHandler((_, _) =>
+                Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest)
+                {
+                    Content = new StringContent(body, Encoding.UTF8, "application/json"),
+                })));
+            using var svc = new ImageryService(http);
+
+            var (ok, msg) = await svc.ValidateCdseCredentialsAsync(creds, CancellationToken.None);
+            Assert(!ok, $"Expected auth failure for error_description straddling secret (pad={descPad}).");
+            Assert(!msg.Contains(secret, StringComparison.Ordinal) && !msg.Contains(prefix12, StringComparison.Ordinal),
+                $"Secret prefix leaked from error_description straddling 200-char cap (pad={descPad}): {msg}");
+            if (descPad == 165)
+            {
+                Assert(msg.Contains("[REDACTED]", StringComparison.Ordinal),
+                    $"Expected [REDACTED] marker in sanitized error_description: {msg}");
+            }
+        }
+
+        // 3. Direct FormatErrorSnippet on malformed/truncated JSON straddling 200/240 chars (even WITHOUT passing secret in secrets)
+        foreach (int malPad in new[] { 155, 170 })
+        {
+            string malformedBody = "{\"error\":\"" + new string('a', malPad) + "\",\"client_secret\":\"" + secret[..18];
+            string snippetWithSecret = CopernicusCdseClient.FormatErrorSnippet(malformedBody, 200, secret);
+            Assert(!snippetWithSecret.Contains(prefix12, StringComparison.Ordinal),
+                $"FormatErrorSnippet(with secret, pad={malPad}) leaked prefix: {snippetWithSecret}");
+
+            string snippetWithoutSecret = CopernicusCdseClient.FormatErrorSnippet(malformedBody, 200);
+            Assert(!snippetWithoutSecret.Contains(prefix12, StringComparison.Ordinal),
+                $"FormatErrorSnippet(pattern-only, pad={malPad}) leaked unclosed JSON secret prefix: {snippetWithoutSecret}");
+            if (malPad == 155)
+            {
+                Assert(snippetWithoutSecret.Contains("[REDACTED]", StringComparison.Ordinal),
+                    $"FormatErrorSnippet(pattern-only, pad={malPad}) missing [REDACTED] marker: {snippetWithoutSecret}");
+            }
+        }
+    }
+
+    private static void TestWaybackMidFlightLockToggleKeepsLockSceneAndOverlayConsistent()
+    {
+        const string wbConfigJson = """
+        {
+          "101": {
+            "itemTitle": "World Imagery (Wayback 2021-07-11)",
+            "itemURL": "https://tiles.invalid/101/{level}/{row}/{col}"
+          },
+          "104": {
+            "itemTitle": "World Imagery (Wayback 2024-07-11)",
+            "itemURL": "https://tiles.invalid/104/{level}/{row}/{col}"
+          }
+        }
+        """;
+
+        using var mockHttp = new HttpClient(new StubHttpMessageHandler((req, _) =>
+        {
+            if (req.RequestUri!.AbsoluteUri == EsriWaybackClient.ConfigEndpoint)
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(wbConfigJson, Encoding.UTF8, "application/json"),
+                });
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        }));
+
+        using var service = new ImageryService(mockHttp);
+        TaskCompletionSource<JsonElement>? tableQueryTcs = null;
+        ManualResetEventSlim? tableQueryStarted = null;
+
+        var mapCtx = new MockMapPluginContext
+        {
+            Snapshot = JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+            {
+                ["layer.name"] = "2021年_测试",
+                ["selection.features"] = new[] { new { values = new { Name = "riverbank" } } },
+            }),
+            OnInvokeAsync = (cmd, _, _) =>
+            {
+                if (cmd == "table.query" && tableQueryTcs is not null)
+                {
+                    tableQueryStarted?.Set();
+                    // Intentionally ignore cancellation token to mirror host RPCs that finish late.
+                    return tableQueryTcs.Task;
+                }
+
+                return Task.FromResult(JsonSerializer.SerializeToElement(new { }));
+            },
+        };
+
+        using var panel = new ImageryPanelControl(mapCtx, service, inlineUiDispatchForTest: true);
+        panel.SelectSourceForTest(ImagerySource.EsriWayback);
+        panel.SetMatchAttrDateCheckedForTest(false);
+
+        var (initFound, _) = panel.ExecuteSearchAndSyncForTestAsync(PublicTestBbox, isAutoFollow: false, CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+        Assert(initFound.Count == 2 &&
+               panel.SelectedSceneForTest?.Id == "wayback-104" &&
+               panel.MainMapStreamKeyForTest == "wb:104",
+            $"Expected initial #104 loaded, got scene={panel.SelectedSceneForTest?.Id}, stream={panel.MainMapStreamKeyForTest}.");
+
+        // 1. Mid-flight lock during paused table.query RPC (via ExecuteAsync operation slot)
+        panel.SetMatchAttrDateCheckedForTest(true);
+        panel.SelectTemporalPresetForTest(TemporalRangePreset.YearFull);
+        panel.SelectYearForTest(2021);
+        // Inline continuation ensures ExecuteAsync's finally runs on this UI thread when SetResult is called.
+        tableQueryTcs = new TaskCompletionSource<JsonElement>();
+        using var started1 = new ManualResetEventSlim(false);
+        tableQueryStarted = started1;
+
+        Task pendingOp = panel.ExecuteSearchViaOperationSlotForTestAsync(PublicTestBbox, isAutoFollow: false);
+        Assert(started1.Wait(TimeSpan.FromSeconds(5)), "Paused table.query RPC did not start.");
+        Assert(!panel.IsSearchButtonEnabledForTest, "Search button should be disabled while query is in flight.");
+
+        // User checks lock while table.query is pending -> locks #104 and invalidates in-flight query
+        panel.SetWaybackLockCheckedForTest(true);
+        Assert(panel.IsWaybackLockedCheckedForTest &&
+               panel.LockedWaybackReleaseForTest == 104 &&
+               panel.SelectedSceneForTest?.Id == "wayback-104" &&
+               panel.MainMapStreamKeyForTest == "wb:104",
+            $"Mid-flight lock state mismatch: checked={panel.IsWaybackLockedCheckedForTest}, lock={panel.LockedWaybackReleaseForTest}, scene={panel.SelectedSceneForTest?.Id}, stream={panel.MainMapStreamKeyForTest}.");
+
+        // Release paused table.query -> stale response must be discarded and busy state must recover cleanly
+        tableQueryTcs.SetResult(JsonSerializer.SerializeToElement(new { }));
+        Assert(pendingOp.Wait(TimeSpan.FromSeconds(5)), "Invalidated mid-flight operation did not complete.");
+        tableQueryTcs = null;
+        tableQueryStarted = null;
+
+        Assert(panel.IsSearchButtonEnabledForTest, "Search button must re-enable in finally after mid-flight lock invalidation.");
+        Assert(panel.IsWaybackLockedCheckedForTest &&
+               panel.LockedWaybackReleaseForTest == 104 &&
+               panel.SelectedSceneForTest?.Id == "wayback-104" &&
+               panel.MainMapStreamKeyForTest == "wb:104",
+            $"Post-response state drifted out of sync: checked={panel.IsWaybackLockedCheckedForTest}, lock={panel.LockedWaybackReleaseForTest}, scene={panel.SelectedSceneForTest?.Id}, stream={panel.MainMapStreamKeyForTest}.");
+
+        // Subsequent auto-follow with 2021 filter now evaluates cleanly against locked #104 -> unlocks and switches to #101
+        _ = panel.ExecuteSearchAndSyncForTestAsync(PublicTestBbox, isAutoFollow: true, CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+        Assert(!panel.IsWaybackLockedCheckedForTest &&
+               panel.LockedWaybackReleaseForTest is null &&
+               panel.SelectedSceneForTest?.Id == "wayback-101" &&
+               panel.MainMapStreamKeyForTest == "wb:101",
+            $"Subsequent follow mismatch: checked={panel.IsWaybackLockedCheckedForTest}, lock={panel.LockedWaybackReleaseForTest}, scene={panel.SelectedSceneForTest?.Id}, stream={panel.MainMapStreamKeyForTest}.");
+
+        // 2. Also verify direct ExecuteSearchAndSyncForTestAsync (without ExecuteAsync) discards stale response on mid-flight lock toggle
+        panel.SelectTemporalPresetForTest(TemporalRangePreset.AllArchive);
+        panel.SetMatchAttrDateCheckedForTest(false);
+        _ = panel.ExecuteSearchAndSyncForTestAsync(PublicTestBbox, isAutoFollow: false, CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+        Assert(panel.SelectedSceneForTest?.Id == "wayback-104" && panel.MainMapStreamKeyForTest == "wb:104",
+            "Reloading AllArchive should select #104.");
+
+        panel.SetMatchAttrDateCheckedForTest(true);
+        panel.SelectTemporalPresetForTest(TemporalRangePreset.YearFull);
+        panel.SelectYearForTest(2021);
+        tableQueryTcs = new TaskCompletionSource<JsonElement>();
+        using var started2 = new ManualResetEventSlim(false);
+        tableQueryStarted = started2;
+
+        Task<(IReadOnlyList<ImageryScene> Found, string DateMatchNote)> directPending =
+            panel.ExecuteSearchAndSyncForTestAsync(PublicTestBbox, isAutoFollow: false, CancellationToken.None);
+        Assert(started2.Wait(TimeSpan.FromSeconds(5)), "Second paused table.query RPC did not start.");
+
+        panel.SetWaybackLockCheckedForTest(true);
+        tableQueryTcs.SetResult(JsonSerializer.SerializeToElement(new { }));
+        Assert(directPending.Wait(TimeSpan.FromSeconds(5)), "Direct mid-flight search did not finish.");
+        var (discarded, _) = directPending.Result;
+        tableQueryTcs = null;
+        tableQueryStarted = null;
+
+        Assert(discarded.Count == 0 &&
+               panel.IsWaybackLockedCheckedForTest &&
+               panel.LockedWaybackReleaseForTest == 104 &&
+               panel.SelectedSceneForTest?.Id == "wayback-104" &&
+               panel.MainMapStreamKeyForTest == "wb:104",
+            $"Direct mid-flight lock toggle must discard stale query and keep #104 locked/selected/streamed (discarded={discarded.Count}, checked={panel.IsWaybackLockedCheckedForTest}, lock={panel.LockedWaybackReleaseForTest}, scene={panel.SelectedSceneForTest?.Id}, stream={panel.MainMapStreamKeyForTest}).");
+    }
+
+    private static void TestEmptySearchClearsMainMapOverlayPreviewAndCopyButtons()
+    {
+        const string wbConfigJson = """
+        {
+          "101": {
+            "itemTitle": "World Imagery (Wayback 2021-07-11)",
+            "itemURL": "https://tiles.invalid/101/{level}/{row}/{col}"
+          },
+          "104": {
+            "itemTitle": "World Imagery (Wayback 2024-07-11)",
+            "itemURL": "https://tiles.invalid/104/{level}/{row}/{col}"
+          }
+        }
+        """;
+
+        byte[] tileRgb = new byte[256 * 256 * 3];
+        Array.Fill(tileRgb, (byte)140);
+        byte[] samplePng = PurePngEncoder.EncodeRgb24(tileRgb, 256, 256);
+        var requestedTiles = new ConcurrentQueue<string>();
+
+        using var mockHttp = new HttpClient(new StubHttpMessageHandler((req, _) =>
+        {
+            if (req.RequestUri!.Host == "tiles.invalid")
+            {
+                requestedTiles.Enqueue(req.RequestUri.AbsolutePath);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(samplePng),
+                });
+            }
+
+            if (req.RequestUri.AbsoluteUri == EsriWaybackClient.ConfigEndpoint)
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(wbConfigJson, Encoding.UTF8, "application/json"),
+                });
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        }));
+
+        using var service = new ImageryService(mockHttp);
+        var mapCtx = new MockMapPluginContext();
+        using var panel = new ImageryPanelControl(mapCtx, service, inlineUiDispatchForTest: true);
+        Assert(mapCtx.LastBasemapCallback is not null, "Main map basemap callback must be registered by default.");
+
+        void LoadAndLock104WithSeededPreview()
+        {
+            panel.SelectSourceForTest(ImagerySource.EsriWayback);
+            panel.SetMatchAttrDateCheckedForTest(false);
+            panel.SelectTemporalPresetForTest(TemporalRangePreset.AllArchive);
+            var (found, _) = panel.ExecuteSearchAndSyncForTestAsync(PublicTestBbox, isAutoFollow: false, CancellationToken.None)
+                .WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+            Assert(found.Count == 2 && panel.SelectedSceneForTest?.Id == "wayback-104", "Failed to load #104.");
+            panel.SetWaybackLockCheckedForTest(true);
+
+            ImageryScene scene104 = panel.SelectedSceneForTest!;
+            panel.SeedRenderedPreviewStateForTest(new RenderedImagery(
+                samplePng,
+                256,
+                256,
+                scene104,
+                RenderPreset.TrueColor,
+                PublicTestBbox,
+                "EPSG:3857",
+                "seed-104",
+                "https://tiles.invalid/104/{z}/{y}/{x}"));
+
+            Assert(panel.IsWaybackLockedCheckedForTest &&
+                   panel.LockedWaybackReleaseForTest == 104 &&
+                   panel.MainMapStreamKeyForTest == "wb:104" &&
+                   panel.HasMainMapRenderableContent &&
+                   panel.HasLastRenderedPreviewForTest &&
+                   panel.IsCopyXyzEnabledForTest &&
+                   panel.IsPopoutEnabledForTest,
+                "Precondition failed: #104 must be locked with active stream, preview, and enabled buttons.");
+        }
+
+        // Positive control: painting a new uncached viewport while #104 is active requests #104 tiles
+        LoadAndLock104WithSeededPreview();
+        while (requestedTiles.TryDequeue(out _)) { }
+        mapCtx.LastBasemapCallback!(null!, new MapFrame(new SpatialEnvelope(110.0, 35.0, 110.1, 35.1), "EPSG:4326", 256, 256));
+        var swPos = Stopwatch.StartNew();
+        while (swPos.ElapsedMilliseconds < 2000 && requestedTiles.IsEmpty)
+        {
+            Thread.Sleep(10);
+        }
+        Assert(!requestedTiles.IsEmpty && requestedTiles.All(p => p.StartsWith("/104/", StringComparison.Ordinal)),
+            $"Positive control failed: expected tile requests for /104/, got count={requestedTiles.Count}.");
+
+        // 1. YearFull 2022 -> 0 scenes: must unlock, clear overlay/preview, disable Copy XYZ & Popout, and issue 0 tile requests on new viewport
+        panel.SelectTemporalPresetForTest(TemporalRangePreset.YearFull);
+        panel.SelectYearForTest(2022);
+        var (emptyYearFound, _) = panel.ExecuteSearchAndSyncForTestAsync(PublicTestBbox, isAutoFollow: false, CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+        Assert(emptyYearFound.Count == 0 &&
+               panel.LoadedScenesForTest.Count == 0 &&
+               panel.SelectedSceneForTest is null &&
+               !panel.IsWaybackLockedCheckedForTest &&
+               panel.LockedWaybackReleaseForTest is null &&
+               panel.MainMapStreamKeyForTest is null &&
+               !panel.HasMainMapRenderableContent &&
+               !panel.HasLastRenderedPreviewForTest &&
+               !panel.IsCopyXyzEnabledForTest &&
+               !panel.IsPopoutEnabledForTest,
+            $"Empty year filter did not fully clear state: stream={panel.MainMapStreamKeyForTest}, renderable={panel.HasMainMapRenderableContent}, raw={panel.HasLastRenderedPreviewForTest}, copy={panel.IsCopyXyzEnabledForTest}, popout={panel.IsPopoutEnabledForTest}.");
+
+        while (requestedTiles.TryDequeue(out _)) { }
+        mapCtx.LastBasemapCallback!(null!, new MapFrame(new SpatialEnvelope(111.0, 35.0, 111.1, 35.1), "EPSG:4326", 256, 256));
+        Thread.Sleep(150);
+        Assert(requestedTiles.IsEmpty,
+            $"Expected 0 tile requests after empty year filter, got {requestedTiles.Count} (first={requestedTiles.FirstOrDefault()}).");
+
+        // 2. Custom single-day 2024-07-12..2024-07-12 -> 0 scenes: must also clear overlay/preview/buttons and issue 0 tile requests
+        LoadAndLock104WithSeededPreview();
+        panel.SelectTemporalPresetForTest(TemporalRangePreset.CustomRange);
+        panel.SetCustomDatesForTest(new DateTime(2024, 7, 12), new DateTime(2024, 7, 12));
+        var (emptyCustomFound, _) = panel.ExecuteSearchAndSyncForTestAsync(PublicTestBbox, isAutoFollow: false, CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+        Assert(emptyCustomFound.Count == 0 &&
+               panel.LoadedScenesForTest.Count == 0 &&
+               panel.SelectedSceneForTest is null &&
+               !panel.IsWaybackLockedCheckedForTest &&
+               panel.LockedWaybackReleaseForTest is null &&
+               panel.MainMapStreamKeyForTest is null &&
+               !panel.HasMainMapRenderableContent &&
+               !panel.HasLastRenderedPreviewForTest &&
+               !panel.IsCopyXyzEnabledForTest &&
+               !panel.IsPopoutEnabledForTest,
+            $"Empty custom date filter did not fully clear state: stream={panel.MainMapStreamKeyForTest}, renderable={panel.HasMainMapRenderableContent}, raw={panel.HasLastRenderedPreviewForTest}, copy={panel.IsCopyXyzEnabledForTest}, popout={panel.IsPopoutEnabledForTest}.");
+
+        while (requestedTiles.TryDequeue(out _)) { }
+        mapCtx.LastBasemapCallback!(null!, new MapFrame(new SpatialEnvelope(112.0, 35.0, 112.1, 35.1), "EPSG:4326", 256, 256));
+        Thread.Sleep(150);
+        Assert(requestedTiles.IsEmpty,
+            $"Expected 0 tile requests after empty custom date filter, got {requestedTiles.Count} (first={requestedTiles.FirstOrDefault()}).");
+
+        // 3. Direct MainMapBasemapOverlay.Clear() also clears static single-scene rendered snapshots (non-streaming S2/Landsat)
+        using var overlay = new MainMapBasemapOverlay(mapCtx, service, static a => a());
+        overlay.SetEnabled(true);
+        var singleScene = new ImageryScene(
+            "S2A_SINGLE_TEST",
+            ImagerySource.Sentinel2L2A,
+            new DateTimeOffset(2024, 7, 11, 0, 0, 0, TimeSpan.Zero),
+            2.0,
+            "Sentinel-2A",
+            "S2A Test");
+        overlay.SetRenderedSnapshot(new RenderedImagery(
+            samplePng,
+            256,
+            256,
+            singleScene,
+            RenderPreset.TrueColor,
+            PublicTestBbox,
+            "EPSG:3857",
+            "snap-test",
+            null));
+        var swSnap = Stopwatch.StartNew();
+        while (swSnap.ElapsedMilliseconds < 2000 && !overlay.HasRenderableContent)
+        {
+            Thread.Sleep(10);
+        }
+        Assert(overlay.HasRenderableContent, "Snapshot should mark overlay renderable after decode.");
+
+        overlay.Clear();
+        Assert(!overlay.HasRenderableContent && overlay.CurrentStreamKey is null,
+            "MainMapBasemapOverlay.Clear() must clear static snapshot and mark overlay non-renderable.");
+    }
+
+    private static void TestWaybackPreviewDownloadLockToggleKeepsScenePreviewAndXyzConsistent()
+    {
+        const string wbConfigJson = """
+        {
+          "101": {
+            "itemTitle": "World Imagery (Wayback 2021-07-11)",
+            "itemURL": "https://tiles.invalid/101/{level}/{row}/{col}"
+          },
+          "104": {
+            "itemTitle": "World Imagery (Wayback 2024-07-11)",
+            "itemURL": "https://tiles.invalid/104/{level}/{row}/{col}"
+          }
+        }
+        """;
+
+        byte[] rgb104 = new byte[256 * 256 * 3];
+        Array.Fill(rgb104, (byte)200);
+        byte[] png104 = PurePngEncoder.EncodeRgb24(rgb104, 256, 256);
+
+        byte[] rgb101 = new byte[256 * 256 * 3];
+        Array.Fill(rgb101, (byte)60);
+        byte[] png101 = PurePngEncoder.EncodeRgb24(rgb101, 256, 256);
+
+        TaskCompletionSource<bool>? gate101 = null;
+        ManualResetEventSlim? tile101Requested = null;
+
+        using var mockHttp = new HttpClient(new StubHttpMessageHandler(async (req, ct) =>
+        {
+            if (req.RequestUri!.AbsoluteUri == EsriWaybackClient.ConfigEndpoint)
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(wbConfigJson, Encoding.UTF8, "application/json"),
+                };
+            }
+
+            if (req.RequestUri.Host == "tiles.invalid")
+            {
+                if (req.RequestUri.AbsolutePath.StartsWith("/104/", StringComparison.Ordinal))
+                {
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new ByteArrayContent(png104),
+                    };
+                }
+
+                if (req.RequestUri.AbsolutePath.StartsWith("/101/", StringComparison.Ordinal))
+                {
+                    tile101Requested?.Set();
+                    TaskCompletionSource<bool>? currentGate = gate101;
+                    if (currentGate is not null)
+                    {
+                        await currentGate.Task.WaitAsync(ct).ConfigureAwait(false);
+                    }
+
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new ByteArrayContent(png101),
+                    };
+                }
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        }));
+
+        using var service = new ImageryService(mockHttp);
+        var mapCtx = new MockMapPluginContext();
+        var prevSyncCtx = SynchronizationContext.Current;
+        using var uiQueue = new BlockingCollection<(SendOrPostCallback Callback, object? State)>();
+        var pumpSyncCtx = new InlinePumpSynchronizationContext(uiQueue);
+        SynchronizationContext.SetSynchronizationContext(pumpSyncCtx);
+
+        void PumpUntil(Func<bool> condition, TimeSpan timeout, string failMsg)
+        {
+            var deadline = Stopwatch.StartNew();
+            while (!condition())
+            {
+                if (deadline.Elapsed > timeout)
+                {
+                    throw new TimeoutException(failMsg);
+                }
+
+                if (uiQueue.TryTake(out var work, TimeSpan.FromMilliseconds(10)))
+                {
+                    work.Callback(work.State);
+                }
+            }
+
+            while (uiQueue.TryTake(out var trailing))
+            {
+                trailing.Callback(trailing.State);
+            }
+        }
+
+        try
+        {
+            using var panel = new ImageryPanelControl(mapCtx, service, inlineUiDispatchForTest: true);
+            panel.SelectSourceForTest(ImagerySource.EsriWayback);
+            panel.SetMatchAttrDateCheckedForTest(false);
+            panel.SelectTemporalPresetForTest(TemporalRangePreset.AllArchive);
+
+            // 1. Load #104 completely (search + preview render)
+            Task initRender = panel.ExecuteSearchAndRenderViaOperationSlotForTestAsync(PublicTestBbox, isAutoFollow: false);
+            PumpUntil(() => initRender.IsCompleted, TimeSpan.FromSeconds(10), "Initial #104 render timed out.");
+            initRender.GetAwaiter().GetResult();
+
+            byte[]? display104 = panel.LastDisplayPngForTest;
+            Assert(panel.SelectedSceneForTest?.Id == "wayback-104" &&
+                   panel.MainMapStreamKeyForTest == "wb:104" &&
+                   panel.RenderedSceneIdForTest == "wayback-104" &&
+                   panel.RenderedXyzUrlForTest == "https://tiles.invalid/104/{z}/{y}/{x}" &&
+                   panel.IsCopyXyzEnabledForTest &&
+                   panel.IsPopoutEnabledForTest &&
+                   display104 is { Length: > 0 },
+                $"Initial #104 full render failed: scene={panel.SelectedSceneForTest?.Id}, rendered={panel.RenderedSceneIdForTest}, xyz={panel.RenderedXyzUrlForTest}.");
+
+            // 2. Switch to YearFull 2021 and pause during #101 preview tile download
+            panel.SelectTemporalPresetForTest(TemporalRangePreset.YearFull);
+            panel.SelectYearForTest(2021);
+            gate101 = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var tileStarted = new ManualResetEventSlim(false);
+            tile101Requested = tileStarted;
+
+            Task pendingRender = panel.ExecuteSearchAndRenderViaOperationSlotForTestAsync(PublicTestBbox, isAutoFollow: false);
+            PumpUntil(() => tileStarted.IsSet, TimeSpan.FromSeconds(5), "#101 preview tile request did not start.");
+
+            // While #101 tiles are still downloading, stale #104 preview and copy/popout buttons must already be cleared/disabled
+            Assert(panel.SelectedSceneForTest?.Id == "wayback-101" &&
+                   panel.MainMapStreamKeyForTest == "wb:101" &&
+                   panel.RenderedSceneIdForTest is null &&
+                   panel.RenderedXyzUrlForTest is null &&
+                   !panel.IsCopyXyzEnabledForTest &&
+                   !panel.IsPopoutEnabledForTest,
+                $"Stale #104 preview leaked during #101 download: scene={panel.SelectedSceneForTest?.Id}, rendered={panel.RenderedSceneIdForTest}, copy={panel.IsCopyXyzEnabledForTest}, popout={panel.IsPopoutEnabledForTest}.");
+
+            // Guard check: invoking CopyXyz during download must not emit /104/
+            panel.CopyXyzUrlForTestAsync().GetAwaiter().GetResult();
+            Assert(!panel.StatusTextForTest.Contains("/104/", StringComparison.Ordinal),
+                $"CopyXyz during download leaked stale /104/ URL: {panel.StatusTextForTest}");
+
+            // User checks Wayback lock during #101 preview download -> locks #101 without killing #101's own preview render
+            panel.SetWaybackLockCheckedForTest(true);
+            Assert(panel.IsWaybackLockedCheckedForTest && panel.LockedWaybackReleaseForTest == 101,
+                $"Locking during #101 preview download must lock #101, got checked={panel.IsWaybackLockedCheckedForTest}, lock={panel.LockedWaybackReleaseForTest}.");
+
+            // Release #101 tiles -> preview finishes cleanly with #101 image, caption, and /101/ XYZ URL
+            gate101.SetResult(true);
+            PumpUntil(() => pendingRender.IsCompleted, TimeSpan.FromSeconds(10), "#101 preview render did not finish after releasing tiles.");
+            pendingRender.GetAwaiter().GetResult();
+            gate101 = null;
+            tile101Requested = null;
+
+            byte[]? display101 = panel.LastDisplayPngForTest;
+            Assert(panel.IsSearchButtonEnabledForTest &&
+                   panel.IsWaybackLockedCheckedForTest &&
+                   panel.LockedWaybackReleaseForTest == 101 &&
+                   panel.SelectedSceneForTest?.Id == "wayback-101" &&
+                   panel.MainMapStreamKeyForTest == "wb:101" &&
+                   panel.RenderedSceneIdForTest == "wayback-101" &&
+                   panel.RenderedXyzUrlForTest == "https://tiles.invalid/101/{z}/{y}/{x}" &&
+                   panel.PreviewCaptionForTest.Contains("2021-07-11", StringComparison.Ordinal) &&
+                   panel.IsCopyXyzEnabledForTest &&
+                   panel.IsPopoutEnabledForTest &&
+                   display101 is { Length: > 0 } &&
+                   !display101.SequenceEqual(display104!),
+                $"Post-download locked #101 state mismatch: lock={panel.LockedWaybackReleaseForTest}, scene={panel.SelectedSceneForTest?.Id}, stream={panel.MainMapStreamKeyForTest}, rendered={panel.RenderedSceneIdForTest}, xyz={panel.RenderedXyzUrlForTest}, caption={panel.PreviewCaptionForTest}.");
+
+            panel.CopyXyzUrlForTestAsync().GetAwaiter().GetResult();
+            Assert(panel.StatusTextForTest.Contains("/101/{z}/{y}/{x}", StringComparison.Ordinal) &&
+                   !panel.StatusTextForTest.Contains("/104/", StringComparison.Ordinal),
+                $"CopyXyz after download must return /101/ URL, got: {panel.StatusTextForTest}");
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(prevSyncCtx);
+        }
+    }
+
+    private sealed class InlinePumpSynchronizationContext(BlockingCollection<(SendOrPostCallback Callback, object? State)> queue) : SynchronizationContext
+    {
+        public override void Post(SendOrPostCallback d, object? state)
+        {
+            try
+            {
+                queue.Add((d, state));
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+    }
+
+    private static void TestOverlappingDelayedSearchCancelDoesNotAbortNewSceneRenderOnLock()
+    {
+        const string wbConfigJson = """
+        {
+          "101": {
+            "itemTitle": "World Imagery (Wayback 2021-07-11)",
+            "itemURL": "https://tiles.invalid/101/{level}/{row}/{col}"
+          },
+          "104": {
+            "itemTitle": "World Imagery (Wayback 2024-07-11)",
+            "itemURL": "https://tiles.invalid/104/{level}/{row}/{col}"
+          }
+        }
+        """;
+
+        byte[] rgb104 = new byte[256 * 256 * 3];
+        Array.Fill(rgb104, (byte)200);
+        byte[] png104 = PurePngEncoder.EncodeRgb24(rgb104, 256, 256);
+
+        byte[] rgb101 = new byte[256 * 256 * 3];
+        Array.Fill(rgb101, (byte)60);
+        byte[] png101 = PurePngEncoder.EncodeRgb24(rgb101, 256, 256);
+
+        TaskCompletionSource<bool>? gate101 = null;
+        ManualResetEventSlim? tile101Started = null;
+
+        using var mockHttp = new HttpClient(new StubHttpMessageHandler(async (req, ct) =>
+        {
+            if (req.RequestUri!.AbsoluteUri == EsriWaybackClient.ConfigEndpoint)
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(wbConfigJson, Encoding.UTF8, "application/json"),
+                };
+            }
+
+            if (req.RequestUri.Host == "tiles.invalid")
+            {
+                if (req.RequestUri.AbsolutePath.StartsWith("/104/", StringComparison.Ordinal))
+                {
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new ByteArrayContent(png104),
+                    };
+                }
+
+                if (req.RequestUri.AbsolutePath.StartsWith("/101/", StringComparison.Ordinal))
+                {
+                    tile101Started?.Set();
+                    TaskCompletionSource<bool>? currentGate = gate101;
+                    if (currentGate is not null)
+                    {
+                        await currentGate.Task.WaitAsync(ct).ConfigureAwait(false);
+                    }
+
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new ByteArrayContent(png101),
+                    };
+                }
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        }));
+
+        foreach (bool cancelOldSearchWithOce in new[] { false, true })
+        {
+            using var service = new ImageryService(mockHttp);
+            TaskCompletionSource<JsonElement>? tableQueryTcs = null;
+            ManualResetEventSlim? tableQueryStarted = null;
+            var mapCtx = new MockMapPluginContext
+            {
+                Snapshot = JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+                {
+                    ["layer.name"] = "2021年_重叠测试",
+                    ["selection.features"] = new[] { new { values = new { Name = "riverbank" } } },
+                }),
+                OnInvokeAsync = (cmd, _, _) =>
+                {
+                    if (cmd == "table.query" && tableQueryTcs is not null)
+                    {
+                        tableQueryStarted?.Set();
+                        // Intentionally ignore ct so old query stays in flight until manually released.
+                        return tableQueryTcs.Task;
+                    }
+
+                    return Task.FromResult(JsonSerializer.SerializeToElement(new { }));
+                },
+            };
+
+            var prevSyncCtx = SynchronizationContext.Current;
+            using var uiQueue = new BlockingCollection<(SendOrPostCallback Callback, object? State)>();
+            SynchronizationContext.SetSynchronizationContext(new InlinePumpSynchronizationContext(uiQueue));
+
+            void PumpUntil(Func<bool> condition, TimeSpan timeout, string failMsg)
+            {
+                var deadline = Stopwatch.StartNew();
+                while (!condition())
+                {
+                    if (deadline.Elapsed > timeout)
+                    {
+                        throw new TimeoutException(failMsg);
+                    }
+
+                    if (uiQueue.TryTake(out var work, TimeSpan.FromMilliseconds(10)))
+                    {
+                        work.Callback(work.State);
+                    }
+                }
+
+                while (uiQueue.TryTake(out var trailing))
+                {
+                    trailing.Callback(trailing.State);
+                }
+            }
+
+            try
+            {
+                using var panel = new ImageryPanelControl(mapCtx, service, inlineUiDispatchForTest: true);
+                panel.SelectSourceForTest(ImagerySource.EsriWayback);
+                panel.SetMatchAttrDateCheckedForTest(false);
+                panel.SelectTemporalPresetForTest(TemporalRangePreset.AllArchive);
+
+                // 1. Load catalog (#104, #101) and render #104
+                Task initTask = panel.ExecuteSearchAndRenderViaOperationSlotForTestAsync(PublicTestBbox, isAutoFollow: false);
+                PumpUntil(() => initTask.IsCompleted, TimeSpan.FromSeconds(10), "Initial #104 render timed out.");
+                initTask.GetAwaiter().GetResult();
+                Assert(panel.SelectedSceneForTest?.Id == "wayback-104" && panel.RenderedSceneIdForTest == "wayback-104",
+                    "Precondition failed: #104 must be loaded and rendered.");
+
+                // 2. Start a 2021 query whose table.query stays hung even after cancellation is requested
+                panel.SetMatchAttrDateCheckedForTest(true);
+                panel.SelectTemporalPresetForTest(TemporalRangePreset.YearFull);
+                panel.SelectYearForTest(2021);
+                tableQueryTcs = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var tqStarted = new ManualResetEventSlim(false);
+                tableQueryStarted = tqStarted;
+
+                Task oldSearchTask = panel.ExecuteSearchAndRenderViaOperationSlotForTestAsync(PublicTestBbox, isAutoFollow: false);
+                PumpUntil(() => tqStarted.IsSet, TimeSpan.FromSeconds(5), "Old table.query did not start.");
+
+                // 3. While old table.query is still hung, manually switch scene combo to #101 and start #101 preview render
+                gate101 = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var t101Started = new ManualResetEventSlim(false);
+                tile101Started = t101Started;
+
+                panel.SelectSceneIndexForTest(1); // #101
+                Assert(panel.SelectedSceneForTest?.Id == "wayback-101" &&
+                       panel.RenderedSceneIdForTest is null &&
+                       !panel.IsCopyXyzEnabledForTest,
+                    "Manual switch to #101 must immediately clear stale #104 preview.");
+
+                Task newRenderTask = panel.ExecuteRenderViaOperationSlotForTestAsync(PublicTestBbox);
+                PumpUntil(() => t101Started.IsSet, TimeSpan.FromSeconds(5), "#101 preview render did not start.");
+
+                // 4. Check Wayback lock while oldSearchTask is STILL hung and #101 tiles are downloading
+                panel.SetWaybackLockCheckedForTest(true);
+                Assert(panel.IsWaybackLockedCheckedForTest && panel.LockedWaybackReleaseForTest == 101,
+                    $"Locking during overlapping #101 render must lock #101 (oce={cancelOldSearchWithOce}).");
+
+                // 5. Now finish oldSearchTask (either return or canceled) and release #101 tiles
+                if (cancelOldSearchWithOce)
+                {
+                    tableQueryTcs.SetCanceled();
+                }
+                else
+                {
+                    tableQueryTcs.SetResult(JsonSerializer.SerializeToElement(new { }));
+                }
+
+                gate101.SetResult(true);
+                PumpUntil(() => oldSearchTask.IsCompleted && newRenderTask.IsCompleted, TimeSpan.FromSeconds(10),
+                    $"Overlapping tasks did not settle (oce={cancelOldSearchWithOce}).");
+                oldSearchTask.GetAwaiter().GetResult();
+                newRenderTask.GetAwaiter().GetResult();
+                tableQueryTcs = null;
+                tableQueryStarted = null;
+                gate101 = null;
+                tile101Started = null;
+
+                // 6. Verify #101 preview completed WITHOUT manual refresh and all states match #101
+                Assert(panel.IsSearchButtonEnabledForTest &&
+                       panel.IsWaybackLockedCheckedForTest &&
+                       panel.LockedWaybackReleaseForTest == 101 &&
+                       panel.SelectedSceneForTest?.Id == "wayback-101" &&
+                       panel.MainMapStreamKeyForTest == "wb:101" &&
+                       panel.RenderedSceneIdForTest == "wayback-101" &&
+                       panel.RenderedXyzUrlForTest == "https://tiles.invalid/101/{z}/{y}/{x}" &&
+                       panel.IsCopyXyzEnabledForTest &&
+                       panel.IsPopoutEnabledForTest &&
+                       panel.LastDisplayPngForTest is { Length: > 0 },
+                    $"Overlapping lock aborted #101 render (oce={cancelOldSearchWithOce}): rendered={panel.RenderedSceneIdForTest}, copy={panel.IsCopyXyzEnabledForTest}, busy={!panel.IsSearchButtonEnabledForTest}, caption={panel.PreviewCaptionForTest}.");
+
+                panel.CopyXyzUrlForTestAsync().GetAwaiter().GetResult();
+                Assert(panel.StatusTextForTest.Contains("/101/{z}/{y}/{x}", StringComparison.Ordinal),
+                    $"CopyXyz after overlapping render must emit /101/ (oce={cancelOldSearchWithOce}), got: {panel.StatusTextForTest}");
+            }
+            finally
+            {
+                SynchronizationContext.SetSynchronizationContext(prevSyncCtx);
+            }
+        }
+    }
+
+    private static string? TryFindBuiltManifestPath()
+    {
+        string direct = Path.Combine(AppContext.BaseDirectory, "plugin.json");
+        if (File.Exists(direct))
+        {
+            return direct;
+        }
+
+        string configDirName = new DirectoryInfo(AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)).Name;
+        string sibling = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "RemoteImageryPreview", configDirName, "plugin.json"));
+        return File.Exists(sibling) ? sibling : null;
+    }
+
     private static SpatialEnvelope BuildProjectedExtentForGeoBox(
         string crs,
         double minLon,
@@ -2629,7 +4183,7 @@ internal static class Program
         catch (Exception ex)
         {
             sw.Stop();
-            Console.WriteLine($"[FAIL] {name} ({sw.ElapsedMilliseconds} ms): {ex.Message}");
+            Console.WriteLine($"[FAIL] {name} ({sw.ElapsedMilliseconds} ms): {ex.Message}\n{ex.StackTrace}");
             results.Add(new TestCaseReport(name, false, sw.ElapsedMilliseconds, ex.Message));
         }
     }
@@ -2659,7 +4213,7 @@ internal static class Program
 
     private sealed class MockPluginContext : IPluginContext
     {
-        public PluginPaths Paths { get; } = new(Path.GetTempPath(), Path.GetTempPath(), Path.GetTempPath());
+        public PluginPaths Paths { get; init; } = new(Path.GetTempPath(), Path.GetTempPath(), Path.GetTempPath());
         public string Id => "remote.imagery.preview";
         public CancellationToken Stopping => CancellationToken.None;
         public JsonElement Snapshot { get; set; } = JsonSerializer.SerializeToElement(new { });
@@ -2695,7 +4249,7 @@ internal static class Program
         private int _activeBasemapRegistrations;
         private int _invalidateCalls;
 
-        public PluginPaths Paths { get; } = new(Path.GetTempPath(), Path.GetTempPath(), Path.GetTempPath());
+        public PluginPaths Paths { get; init; } = new(Path.GetTempPath(), Path.GetTempPath(), Path.GetTempPath());
         public string Id => "remote.imagery.preview";
         public CancellationToken Stopping => CancellationToken.None;
         public JsonElement Snapshot { get; set; } = JsonSerializer.SerializeToElement(new { });
@@ -2705,6 +4259,7 @@ internal static class Program
         public int ActiveBasemapRegistrations => Volatile.Read(ref _activeBasemapRegistrations);
         public int InvalidateCalls => Volatile.Read(ref _invalidateCalls);
         public Action<DrawingContext, MapFrame>? LastBasemapCallback { get; private set; }
+        public Func<string, JsonElement, CancellationToken, Task<JsonElement>>? OnInvokeAsync { get; set; }
 
         public MapFrame CurrentFrame => new(new SpatialEnvelope(0, 0, 1, 1), "EPSG:4326", 800, 600);
 
@@ -2713,7 +4268,9 @@ internal static class Program
         public void RegisterProvider(string extension, Func<IDataProvider> factory) { }
 
         public Task<JsonElement> InvokeAsync(string command, JsonElement arguments, CancellationToken cancellationToken = default) =>
-            Task.FromResult(JsonSerializer.SerializeToElement(new { }));
+            OnInvokeAsync is not null
+                ? OnInvokeAsync(command, arguments, cancellationToken)
+                : Task.FromResult(JsonSerializer.SerializeToElement(new { }));
 
         public IDisposable RegisterBasemap(Action<DrawingContext, MapFrame> render)
         {

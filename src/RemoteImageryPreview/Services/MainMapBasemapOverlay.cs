@@ -413,6 +413,57 @@ public sealed class MainMapBasemapOverlay : IDisposable
         }
     }
 
+    /// <summary>
+    /// Synchronously clears any active streaming tile source, rendered static snapshot,
+    /// and warped projected frame so subsequent map paints emit zero tile requests and
+    /// fall back cleanly to the host basemap.
+    /// </summary>
+    public void Clear()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        Interlocked.Increment(ref _snapshotRevision);
+
+        bool hadContent;
+        bool isEnabled;
+        lock (_stateLock)
+        {
+            hadContent = _streamingSource is not null ||
+                         _snapshotRgb.HasValue ||
+                         _snapshotWgsBbox.HasValue ||
+                         _snapshotProjectedExtent.HasValue;
+            _streamingSource = null;
+            _snapshotRgb = null;
+            _snapshotWgsBbox = null;
+            _snapshotCrs = null;
+            _snapshotProjectedExtent = null;
+            _snapshotProjectedCrs = null;
+            isEnabled = _enabled;
+        }
+
+        Bitmap? staleSnapBmp;
+        lock (_bitmapLock)
+        {
+            staleSnapBmp = _snapshotBitmap;
+            _snapshotBitmap = null;
+        }
+
+        if (staleSnapBmp is not null)
+        {
+            RunOnUiOrDirect(staleSnapBmp.Dispose);
+        }
+
+        _failedTiles.Clear();
+        CancelAndResetWarpState();
+        if ((hadContent || staleSnapBmp is not null) && isEnabled)
+        {
+            RequestMapInvalidate();
+        }
+    }
+
     private static bool AreSameStreamingSource(StreamingTileSource? a, StreamingTileSource? b)
     {
         if (a is null && b is null)

@@ -5,7 +5,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>RemoteImageryPreview</AssemblyName>
     <RootNamespace>RemoteImageryPreview</RootNamespace>
-    <Version>0.0.8</Version>
+    <Version>0.0.9</Version>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <AnalysisLevel>latest-recommended</AnalysisLevel>
     <GenerateDependencyFile>false</GenerateDependencyFile>

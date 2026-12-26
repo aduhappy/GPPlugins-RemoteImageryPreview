@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.0.9 (2026-12-26)
+
+- **Source-adaptive temporal range selector (Scheme A)**: Replaced manual start/end date text inputs with a unified "时间范围" preset dropdown (`近 30 天`, `近 3 个月`, `近 6 个月`, `近 1 年`, `全部存档`, `按年份（生长季 5–10月）`, `按年份（全年）`, `自定义日期…`) with source-specific year bounds and growing-season presets; switched `哥白尼 S2 年度无云 (EOX)` to a direct target-year dropdown (`2025`–`2017`) with date-range filtering and boundary clamping in `ImageryService`; added an expandable dual Avalonia `CalendarDatePicker` for custom ranges with `start <= end` validation and full UI synchronization when auto-matching layer years or feature dates.
+- **Security & GeoMarket compliance cleanup**: Removed plaintext `cdse_client_secret` and `cdse_client_id` from `plugin.json` `contributes.settings` (converging optional CDSE OAuth2 credentials to local private `cdse_credentials.json` and `CDSE_CLIENT_ID` / `CDSE_CLIENT_SECRET` environment variables while keeping crash-free compatibility with legacy host setting snapshots); added `"author": "aduhappy"` manifest metadata.
+
 ## v0.0.8 (2026-12-15)
 
 - **Universal streaming main-map tile engine**: Extended `MainMapBasemapOverlay` to support `{level}/{row}/{col}`, `{z}/{y}/{x}`, `{z}/{x}/{y}` templates and pluggable async `POST` tile fetchers with per-stream cache isolation, per-source zoom bounds, off-lock bitmap creation, and bounded 7 s failure-cooldown self-healing (transient network/429 failures no longer stick as blank tiles).

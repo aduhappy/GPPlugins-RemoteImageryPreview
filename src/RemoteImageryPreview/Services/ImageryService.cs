@@ -92,7 +92,7 @@ public sealed class ImageryService : IDisposable
             ImagerySource.EsriWayback =>
                 await wb.GetReleasesAsync(startDate, endDate, cancellationToken).ConfigureAwait(false),
             ImagerySource.CopernicusCloudless =>
-                CopernicusEoxClient.GetAnnualCatalog(),
+                CopernicusEoxClient.FilterCatalogByDateRange(startDate, endDate),
             ImagerySource.CopernicusCdse =>
                 GetCdseCredentials().IsConfigured
                     ? [CopernicusCdseClient.CreateVirtualScene(startDate, endDate, maxCloudCover)]
@@ -347,7 +347,7 @@ public sealed class ImageryService : IDisposable
         {
             Timeout = TimeSpan.FromSeconds(45),
         };
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("GeoPreviewer-RemoteImageryPreview/0.0.8");
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("GeoPreviewer-RemoteImageryPreview/0.0.9");
         _ownedHttpClient = client;
         return client;
     }

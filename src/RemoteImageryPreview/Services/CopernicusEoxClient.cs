@@ -55,6 +55,32 @@ public sealed class CopernicusEoxClient
         return list;
     }
 
+    public static IReadOnlyList<ImageryScene> FilterCatalogByDateRange(DateOnly startDate, DateOnly endDate)
+    {
+        if (endDate < startDate)
+        {
+            (startDate, endDate) = (endDate, startDate);
+        }
+
+        IReadOnlyList<ImageryScene> catalog = GetAnnualCatalog();
+        var filtered = catalog
+            .Where(scene =>
+            {
+                int year = scene.ReleaseNumber ?? scene.AcquiredUtc.Year;
+                return year >= startDate.Year && year <= endDate.Year;
+            })
+            .ToList();
+
+        if (filtered.Count > 0)
+        {
+            return filtered;
+        }
+
+        int fallbackYear = endDate.Year < MinYear ? MinYear : MaxYear;
+        int idx = FindMatchingYearIndex(catalog, fallbackYear);
+        return idx >= 0 ? [catalog[idx]] : catalog;
+    }
+
     public static int FindMatchingYearIndex(IReadOnlyList<ImageryScene> scenes, int targetYear)
     {
         ArgumentNullException.ThrowIfNull(scenes);
